@@ -1,0 +1,7 @@
+websockets>=16.0
+numpy>=2.0
+scipy>=1.13
+msgpack>=1.1
+radiacode>=0.3.5
+# SoapySDR must be installed via conda-forge — NOT pip-installable:
+#   conda install -c conda-forge soapysdr soapysdr-module-hackrf
