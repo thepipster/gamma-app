@@ -41,7 +41,46 @@ export interface DeviceStatusMessage {
   max_sample_rate_hz?: number;
 }
 
-export type ServerMessage = RfFftFrame | GammaDoseMessage | GammaSpectrumMessage | DeviceStatusMessage;
+export interface SamplesSavedMessage {
+  type: "samples_saved";
+  filename?: string;
+  filepath?: string;
+  anomaly_freq_hz: number;
+  center_freq_hz?: number;
+  sample_rate_hz?: number;
+  n_frames?: number;
+  duration_s?: number;
+  error?: string;
+}
+
+export interface CaptureInfo {
+  filename: string;
+  freq_hz: number;
+  unix_ts: number;
+  size_bytes: number;
+}
+
+export interface CapturesListMessage {
+  type: "captures_list";
+  captures: CaptureInfo[];
+}
+
+export interface GammaSavedMessage {
+  type: "gamma_saved";
+  filename?: string;
+  n_frames?: number;
+  duration_s?: number;
+  error?: string;
+}
+
+export type ServerMessage =
+  | RfFftFrame
+  | GammaDoseMessage
+  | GammaSpectrumMessage
+  | DeviceStatusMessage
+  | SamplesSavedMessage
+  | CapturesListMessage
+  | GammaSavedMessage;
 
 // === Client → Server ===
 
@@ -75,10 +114,34 @@ export interface SetSweepCommand {
   stop_hz?: number;
 }
 
+export interface SaveSamplesCommand {
+  type: "save_samples";
+  anomaly_freq_hz: number;
+  label?: string;
+}
+
+export interface ListCapturesCommand {
+  type: "list_captures";
+}
+
+export interface DeleteCaptureCommand {
+  type: "delete_capture";
+  filename: string;
+}
+
+export interface SaveGammaCommand {
+  type: "save_gamma";
+  label?: string;
+}
+
 export type ClientCommand =
   | SetFrequencyCommand
   | SetSampleRateCommand
   | SetSweepCommand
+  | SaveSamplesCommand
+  | ListCapturesCommand
+  | DeleteCaptureCommand
+  | SaveGammaCommand
   | SubscribeCommand
   | ScanHardwareCommand
   | EnableMockCommand;

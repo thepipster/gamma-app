@@ -13,7 +13,15 @@ from websockets.asyncio.server import ServerConnection
 
 logger = logging.getLogger("ws_server")
 
-DEFAULT_STREAMS = {"rf_fft", "gamma_dose", "gamma_spectrum", "device_status"}
+DEFAULT_STREAMS = {
+    "rf_fft",
+    "gamma_dose",
+    "gamma_spectrum",
+    "device_status",
+    "samples_saved",
+    "captures_list",
+    "gamma_saved",
+}
 
 
 class WebSocketServer:
@@ -54,7 +62,7 @@ class WebSocketServer:
         for stream in DEFAULT_STREAMS:
             self._subscribers.setdefault(stream, set()).add(ws)
 
-        # Replay cached device status so new clients see current mode immediately
+        # Replay cached device status so new clients see it immediately.
         for status_msg in self._status_cache.values():
             try:
                 await ws.send(json.dumps(status_msg))
@@ -113,7 +121,7 @@ class WebSocketServer:
                 if attempt < MAX_ATTEMPTS:
                     logger.warning(
                         "Cannot bind port %d (attempt %d/%d): %s "
-                        "— is another backend instance running? Retrying in 1 s",
+                        "— another backend running? Retrying in 1 s",
                         self.port, attempt, MAX_ATTEMPTS, e,
                     )
                     await asyncio.sleep(1.0)

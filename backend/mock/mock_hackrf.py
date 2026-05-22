@@ -34,6 +34,7 @@ def generate_mock_sweep_frame(
     stop_hz: int,
     sample_rate_hz: int,
     fft_size: int = 1024,
+    max_display_bins: int = 2048,
 ) -> dict:
     """
     Simulated wideband sweep frame.
@@ -70,13 +71,20 @@ def generate_mock_sweep_frame(
 
     bins -= bins.max()
 
+    # Downsample to max_display_bins so the JSON payload stays small.
+    if total_bins > max_display_bins:
+        idx = np.round(
+            np.linspace(0, total_bins - 1, max_display_bins)
+        ).astype(int)
+        bins = bins[idx]
+
     return {
         "type": "rf_fft",
         "ts": t,
         "center_freq_hz": (start_hz + stop_hz) // 2,
         "sample_rate_hz": span_hz,
         "bins": bins.tolist(),
-        "len": total_bins,
+        "len": len(bins),
         "sweep_mode": True,
         "n_hops": n_hops,
     }

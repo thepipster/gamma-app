@@ -5,6 +5,8 @@
 This is a desktop application to show live sensor data to help find and identify gamma and RF anomolies in the detection of UAP.
 This application will interface with a HackRF and a Radiocode 110 gamma sensor. It displays RF and gamma spectrum and and help identify anomolies and record that data.
 
+The entire purpose of this application is to monitor sensors, right now the SDR and the radiacode, and watch for anomolous events that could indicate a UFO - such as a gamma burst, RF burst. If detetected, we want to be able to "zoom in" on that event and make sure we record the data for future playback and further analysis
+
 ## Recommended: Tauri + Vue/TypeScript + Python sidecar
 
 ### Frontend: Tauri 2 with Vue 3 + TypeScript

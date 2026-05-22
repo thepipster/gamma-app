@@ -106,6 +106,7 @@ h2 {
   flex-direction: column;
   min-width: 280px;
   max-width: 420px;
+  min-height: 0;
 }
 footer { flex-shrink: 0; }
 </style>

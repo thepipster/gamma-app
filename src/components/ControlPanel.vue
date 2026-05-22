@@ -75,15 +75,15 @@ import { useDeviceStatus } from "../composables/useDeviceStatus";
 const { setFrequency, setSampleRate, enableSweep, disableSweep, latestFrame, wsStatus } = useHackRF();
 const { hackrfMaxRate } = useDeviceStatus();
 
-const sweeping = ref(false);
+const sweeping = ref(true);   // start in sweep mode
 
 // Fixed mode state
-const centerMHz = ref(915);
+const centerMHz = ref(1500);
 const spanMHz = ref(8);
 
-// Sweep mode state
-const sweepStartMHz = ref(88);
-const sweepStopMHz = ref(108);
+// Sweep mode state — default 1–2 GHz
+const sweepStartMHz = ref(1000);
+const sweepStopMHz = ref(2000);
 
 // ── Fixed mode ────────────────────────────────────────────────────────────────
 
@@ -151,12 +151,16 @@ function goSweep() {
 
 // ── Boot / sync ───────────────────────────────────────────────────────────────
 
-// Send fixed defaults as soon as the WebSocket connects.
+// Send sweep or fixed defaults as soon as the WebSocket connects.
 const stopConnectWatch = watch(wsStatus, (status) => {
   if (status !== "connected") return;
   stopConnectWatch();
-  setFrequency(Math.round(centerMHz.value * 1e6));
-  setSampleRate(Math.round(spanMHz.value * 1e6));
+  if (sweeping.value) {
+    applySweep();
+  } else {
+    setFrequency(Math.round(centerMHz.value * 1e6));
+    setSampleRate(Math.round(spanMHz.value * 1e6));
+  }
 });
 
 // Sync fixed controls from the first received frame (reflects hardware clamping).
