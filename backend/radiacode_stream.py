@@ -12,9 +12,8 @@ API notes (radiacode >= 0.3):
   - device.spectrum() → Spectrum with .counts, .a0/.a1/.a2 calibration coeffs
     energy_keV = a0 + a1*channel + a2*channel²
 
-Does NOT auto-fall-back to mock data. If the device is absent the stream
-enters an idle/unavailable state and waits for an 'enable_mock' message
-(Simulate button) or a 'scan_hardware' message.
+If the device is absent the stream enters an idle/unavailable state and waits
+for a 'scan_hardware' message or the next automatic rescan.
 """
 import asyncio
 import logging
@@ -38,16 +37,14 @@ os.makedirs(GAMMA_CAPTURES_DIR, exist_ok=True)
 
 
 class RadiacodeStream:
-    def __init__(self, server, mock: bool = False) -> None:
+    def __init__(self, server) -> None:
         self.server = server
-        self.mock = mock
         self._device = None
         self._mode: str = "unknown"
         self._serial: str = ""
         self._dose_total_usvh: float = 0.0
         self._last_dose_rate_usvh: float = 0.0   # updated by DoseRateDB only
         self._rescan_event = asyncio.Event()
-        self._mock_event = asyncio.Event()
 
         self._gamma_buffer: deque[dict] = deque(
             maxlen=GAMMA_BUFFER_SECS
@@ -55,7 +52,6 @@ class RadiacodeStream:
 
         reg = server.register_control_handler
         reg("scan_hardware", self._handle_scan_hardware)
-        reg("enable_mock", self._handle_enable_mock)
         reg("save_gamma", self._handle_save_gamma)
 
     async def _publish_status(self) -> None:
@@ -71,10 +67,6 @@ class RadiacodeStream:
     async def _handle_scan_hardware(self, _msg: dict) -> None:
         logger.info("Radiacode: hardware scan requested")
         self._rescan_event.set()
-
-    async def _handle_enable_mock(self, _msg: dict) -> None:
-        logger.info("Radiacode: simulation requested")
-        self._mock_event.set()
 
     async def _handle_save_gamma(self, msg: dict) -> None:
         frames = list(self._gamma_buffer)
@@ -243,9 +235,7 @@ class RadiacodeStream:
         return latest_dose_msg, spectrum_msg
 
     async def run(self) -> None:
-        if self.mock:
-            await self._run_mock()
-        elif self._init_hardware():
+        if self._init_hardware():
             self._mode = "hardware"
             await self._publish_status()
             await self._run_hardware()
@@ -256,21 +246,13 @@ class RadiacodeStream:
         self._mode = "unavailable"
         self._serial = ""
         await self._publish_status()
-        logger.info(
-            "Radiacode not found — waiting for hardware or Simulate button"
-        )
+        logger.info("Radiacode not found — waiting for hardware")
         self._rescan_event.clear()
-        self._mock_event.clear()
         last_scan = time.monotonic()
 
         while True:
             try:
                 await asyncio.sleep(0.25)
-
-                if self._mock_event.is_set():
-                    self._mock_event.clear()
-                    await self._run_mock()
-                    return
 
                 now = time.monotonic()
                 explicit = self._rescan_event.is_set()
@@ -331,50 +313,3 @@ class RadiacodeStream:
                     await self._run_idle()
                     return
                 await asyncio.sleep(2.0)
-
-    async def _run_mock(self) -> None:
-        from mock.mock_radiacode import (  # noqa: PLC0415
-            generate_mock_dose,
-            generate_mock_spectrum,
-        )
-
-        self._mode = "mock"
-        await self._publish_status()
-        logger.info("Radiacode stream running (MOCK)")
-
-        while True:
-            try:
-                dose_msg = generate_mock_dose()
-                spectrum_msg = generate_mock_spectrum()
-                self._gamma_buffer.append({
-                    "ts": time.time(),
-                    "dose_msg": dose_msg,
-                    "spectrum_msg": spectrum_msg,
-                })
-                await self.server.publish("gamma_dose", dose_msg)
-                await self.server.publish(
-                    "gamma_spectrum", spectrum_msg
-                )
-
-                try:
-                    await asyncio.wait_for(
-                        self._rescan_event.wait(), timeout=POLL_INTERVAL_S
-                    )
-                    self._rescan_event.clear()
-                    logger.info("Radiacode: attempting hardware re-detect...")
-                    if self._init_hardware():
-                        self._mode = "hardware"
-                        await self._publish_status()
-                        await self._run_hardware()
-                        return
-                    else:
-                        logger.info(
-                            "Radiacode: still no device found, staying mock"
-                        )
-                        await self._publish_status()
-                except asyncio.TimeoutError:
-                    pass
-
-            except asyncio.CancelledError:
-                logger.info("Mock Radiacode stream stopped")
-                return

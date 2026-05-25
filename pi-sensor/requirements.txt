@@ -1,0 +1,9 @@
+pyusb>=1.2.1
+numpy>=1.21.0
+requests
+sparkfun-qwiic-micropressure
+adafruit-blinka
+adafruit-circuitpython-mlx90393
+rpi-lgpio
+radiacode
+websockets>=12.0

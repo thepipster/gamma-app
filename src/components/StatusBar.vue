@@ -17,23 +17,17 @@
       <span v-if="gammaActive" class="detail">{{ dose!.dose_rate_usvh.toFixed(3) }} μSv/h</span>
     </div>
 
+    <!-- Pi sensors -->
+    <div class="status-item" :class="piClass">
+      <span class="dot" />
+      <span>Pi: {{ piStatusText }}</span>
+    </div>
+
     <!-- Backend -->
     <div class="status-item" :class="backendClass">
       <span class="dot" />
       <span>Backend: {{ backendStatusText }}</span>
     </div>
-
-    <!-- Simulate button -->
-    <button
-      class="sim-btn"
-      :class="{ active: anyMock, unavailable: anyUnavailable }"
-      :disabled="wsOffline || allHardware"
-      @click="enableMock"
-      title="Stream simulated data (no hardware required)"
-    >
-      <span class="sim-icon">⚗</span>
-      {{ anyMock ? "Simulating" : "Simulate" }}
-    </button>
 
     <!-- Find Hardware button -->
     <button
@@ -56,10 +50,12 @@ import { computed } from "vue";
 import { useHackRF } from "../composables/useHackRF";
 import { useRadiacode } from "../composables/useRadiacode";
 import { useDeviceStatus, type HardwareMode } from "../composables/useDeviceStatus";
+import { usePiSensors } from "../composables/usePiSensors";
 
 const { wsStatus: rfWsStatus, latestFrame, frameCount } = useHackRF();
 const { dose } = useRadiacode();
-const { hackrfMode, hackrfName, radiacodeMode, scanning, scanHardware, enableMock } = useDeviceStatus();
+const { hackrfMode, hackrfName, radiacodeMode, scanning, scanHardware } = useDeviceStatus();
+const { connectedCount: piCount, sensorList: piSensors } = usePiSensors();
 
 const appVersion = __APP_VERSION__;
 
@@ -67,22 +63,20 @@ const rfActive = computed(() => latestFrame.value !== null);
 const gammaActive = computed(() => dose.value !== null);
 const wsOffline = computed(() => rfWsStatus.value !== "connected");
 
-const anyMock = computed(
-  () => hackrfMode.value === "mock" || radiacodeMode.value === "mock"
-);
-const anyUnavailable = computed(
-  () => hackrfMode.value === "unavailable" || radiacodeMode.value === "unavailable"
-);
-const allHardware = computed(
-  () => hackrfMode.value === "hardware" && radiacodeMode.value === "hardware"
-);
-
 function modeBadgeText(mode: HardwareMode): string {
   if (mode === "hardware") return "LIVE";
-  if (mode === "mock") return "SIM";
   if (mode === "unavailable") return "NONE";
   return "···";
 }
+
+const piClass = computed(() => (piCount.value > 0 ? "active" : "inactive"));
+const piStatusText = computed(() => {
+  if (piCount.value === 0) {
+    return piSensors.value.length > 0 ? "offline" : "none";
+  }
+  const replaying = piSensors.value.some((s) => s.replaying);
+  return `${piCount.value} online${replaying ? " · replaying" : ""}`;
+});
 
 const rfClass = computed(() => (rfActive.value ? "active" : "inactive"));
 const gammaClass = computed(() => (gammaActive.value ? "active" : "inactive"));
@@ -99,17 +93,24 @@ const backendStatusText = computed(() =>
 .status-bar {
   display: flex;
   align-items: center;
-  gap: 20px;
-  padding: 5px 14px;
-  background: #080808;
-  border-top: 1px solid #1e1e1e;
-  font-size: 11px;
-  font-family: monospace;
+  gap: 10px;
+  padding: 8px 14px;
+  background: color-mix(in srgb, var(--bg-shell), #000 12%);
+  border-top: 1px solid var(--border-default);
+  font-size: var(--font-size-sm);
+  font-family: var(--font-mono);
+  min-width: 0;
 }
 .status-item {
   display: flex;
   align-items: center;
   gap: 6px;
+  min-height: 24px;
+  padding: 3px 8px;
+  background: var(--surface-0);
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  white-space: nowrap;
 }
 .dot {
   width: 7px;
@@ -121,28 +122,23 @@ const backendStatusText = computed(() =>
   background: #00ff88;
   box-shadow: 0 0 5px #00ff88;
 }
-.inactive .dot { background: #555; }
-.active { color: #aaa; }
-.inactive { color: #444; }
+.inactive .dot { background: #687176; }
+.active { color: var(--text-strong); }
+.inactive { color: var(--text-dim); }
 
-.device-name { color: #888; }
+.device-name { color: var(--text-default); }
 
 .mode-badge {
-  padding: 1px 5px;
-  border-radius: 3px;
-  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: var(--font-size-xs);
   font-weight: 700;
-  letter-spacing: 0.06em;
+  letter-spacing: var(--letter-spaced-md);
 }
 .mode-badge.hardware {
-  background: rgba(0, 255, 136, 0.15);
-  color: #00ff88;
+  background: var(--accent-green-soft);
+  color: var(--accent-green);
   border: 1px solid rgba(0, 255, 136, 0.35);
-}
-.mode-badge.mock {
-  background: rgba(255, 160, 0, 0.12);
-  color: #ffa000;
-  border: 1px solid rgba(255, 160, 0, 0.3);
 }
 .mode-badge.unavailable {
   background: rgba(255, 60, 60, 0.08);
@@ -151,61 +147,45 @@ const backendStatusText = computed(() =>
 }
 .mode-badge.unknown {
   background: transparent;
-  color: #444;
+  color: var(--text-dim);
   border: 1px solid #333;
 }
 
-.detail { color: #555; }
+.detail { color: var(--text-muted); }
 
-/* Shared button base */
-.sim-btn,
 .scan-btn {
   display: flex;
   align-items: center;
   gap: 5px;
-  padding: 3px 10px;
-  background: #141414;
-  border: 1px solid #333;
-  border-radius: 3px;
-  color: #888;
-  font-family: monospace;
-  font-size: 11px;
+  min-height: 30px;
+  padding: 4px 11px;
+  background: var(--surface-1);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  color: var(--text-default);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-sm);
   cursor: pointer;
-  transition: border-color 0.15s, color 0.15s;
-}
-.scan-btn { margin-left: 0; }
-
-.sim-btn:hover:not(:disabled) {
-  border-color: #ffa000;
-  color: #ffa000;
-}
-.sim-btn.unavailable:not(:disabled) {
-  border-color: rgba(255, 160, 0, 0.4);
-  color: #cc8800;
-}
-.sim-btn.active {
-  border-color: rgba(255, 160, 0, 0.5);
-  color: #ffa000;
-  background: rgba(255, 160, 0, 0.06);
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
 }
 
 .scan-btn:hover:not(:disabled) {
-  border-color: #00ff88;
-  color: #00ff88;
+  background: var(--accent-green-soft);
+  border-color: var(--accent-green);
+  color: var(--accent-green);
 }
 .scan-btn.scanning {
   border-color: #ffa000;
   color: #ffa000;
 }
 
-.sim-btn:disabled,
 .scan-btn:disabled {
   opacity: 0.4;
   cursor: not-allowed;
 }
 
 .scan-icon {
-  font-size: 13px;
+  font-size: var(--font-size-lg);
   line-height: 1;
 }
 .scan-btn.scanning .scan-icon {
@@ -214,11 +194,11 @@ const backendStatusText = computed(() =>
 }
 
 .sim-icon {
-  font-size: 12px;
+  font-size: var(--font-size-md);
   line-height: 1;
 }
 
-.version { margin-left: auto; color: #2a2a2a; }
+.version { margin-left: auto; color: var(--text-faint); }
 
 @keyframes spin {
   to { transform: rotate(360deg); }

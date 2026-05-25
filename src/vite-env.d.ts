@@ -8,8 +8,3 @@ declare module "*.vue" {
 
 // Injected by vite.config.ts define
 declare const __APP_VERSION__: string;
-
-interface ImportMetaEnv {
-  readonly VITE_MOCK_BACKEND?: string;
-}
-

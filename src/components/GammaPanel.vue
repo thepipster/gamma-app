@@ -540,7 +540,7 @@ function drawSpectrumChart(counts: readonly number[]) {
   }
 
   // Labels
-  ctx.fillStyle = "#444";
+  ctx.fillStyle = "#8a8a8a";
   ctx.font = "9px monospace";
   ctx.textBaseline = "top";
   ctx.textAlign = "right";
@@ -577,11 +577,11 @@ function drawAxis(channels: number, a0: number, a1: number, a2: number) {
     ctx.lineTo(Math.round(x) + 0.5, 5);
     ctx.stroke();
     ctx.textAlign = "center";
-    ctx.fillStyle = "#555";
+    ctx.fillStyle = "#9a9a9a";
     ctx.fillText(`${Math.round(kev)}`, x, 7);
   }
   ctx.textAlign = "right";
-  ctx.fillStyle = "#333";
+  ctx.fillStyle = "#8a8a8a";
   ctx.fillText("keV", W - 2, 7);
 }
 
@@ -591,16 +591,22 @@ let wfCtx: CanvasRenderingContext2D | null = null;
 let wfImageData: ImageData | null = null;
 
 onMounted(() => {
+  const sp = spectrumRef.value;
+  if (sp) {
+    sp.width = W * DPR; sp.height = SPEC_H * DPR;
+    sp.style.height = SPEC_H + "px";
+  }
+  const ax = axisRef.value;
+  if (ax) {
+    ax.width = W * DPR; ax.height = AXIS_H * DPR;
+    ax.style.height = AXIS_H + "px";
+  }
+
   const wf = waterfallRef.value;
   if (!wf) return;
   wfCtx = wf.getContext("2d");
   wfImageData = wfCtx!.createImageData(W, WF_H);
   for (let i = 3; i < wfImageData.data.length; i += 4) wfImageData.data[i] = 255;
-
-  const sp = spectrumRef.value;
-  if (sp) { sp.width = W * DPR; sp.height = SPEC_H * DPR; }
-  const ax = axisRef.value;
-  if (ax) { ax.width = W * DPR; ax.height = AXIS_H * DPR; }
 });
 
 function pushWaterfallRow(counts: readonly number[]) {
@@ -669,8 +675,9 @@ watch(specAnomalies, () => {
 
 <style scoped>
 .gamma-panel {
-  background: #0d0d0d;
-  border: 1px solid #333;
+  background: var(--surface-1);
+  border: 1px solid var(--border-default);
+  box-shadow: var(--shadow-panel);
   display: flex;
   flex-direction: column;
   flex: 1;
@@ -682,17 +689,17 @@ watch(specAnomalies, () => {
   display: flex;
   align-items: baseline;
   gap: 8px;
-  padding: 8px 10px 4px;
-  font-family: monospace;
+  padding: 10px 12px 6px;
+  font-family: var(--font-mono);
   flex-shrink: 0;
 }
-.label { color: #555; font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; }
-.value { font-size: 26px; font-weight: bold; line-height: 1; }
-.value.inactive { color: #333; }
-.value.normal   { color: #00ff88; }
-.value.alert    { color: #ff4444; animation: pulse 0.6s infinite alternate; }
-.unit  { color: #666; font-size: 12px; }
-.total { color: #3a3a3a; font-size: 11px; margin-left: auto; }
+.label { color: var(--text-muted); font-size: var(--font-size-sm); text-transform: uppercase; letter-spacing: var(--letter-spaced-md); }
+.value { font-size: var(--font-size-readout-lg); font-weight: bold; line-height: 1; }
+.value.inactive { color: var(--text-dim); }
+.value.normal   { color: var(--accent-green); }
+.value.alert    { color: var(--accent-red); animation: pulse 0.6s infinite alternate; }
+.unit  { color: var(--text-secondary); font-size: var(--font-size-md); }
+.total { color: var(--text-dim); font-size: var(--font-size-sm); margin-left: auto; }
 
 /* ── Dose status bar ──────────────────────────────────────────────────────── */
 
@@ -700,11 +707,11 @@ watch(specAnomalies, () => {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 3px 10px;
-  font-family: monospace;
-  font-size: 11px;
-  background: #0a0a0a;
-  border-top: 1px solid #1a1a1a;
+  padding: 5px 12px;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-sm);
+  background: var(--surface-0);
+  border-top: 1px solid var(--border-subtle);
   flex-shrink: 0;
 }
 .gamma-status-bar.anomaly {
@@ -712,18 +719,18 @@ watch(specAnomalies, () => {
   border-top-color: #ff4444;
   animation: pulse-border 0.8s infinite alternate;
 }
-.anomaly-flash  { color: #ff4444; font-weight: bold; letter-spacing: 0.08em; }
+.anomaly-flash  { color: #ff4444; font-weight: bold; letter-spacing: var(--letter-spaced-lg); }
 .anomaly-excess { color: #ff8888; flex: 1; }
-.baseline-info  { color: #3a3a3a; }
-.threshold-sep  { color: #2a2a2a; }
-.threshold-info { color: #2a4a2a; }
-.baseline-age   { color: #2a2a2a; }
+.baseline-info  { color: var(--text-dim); }
+.threshold-sep  { color: var(--text-faint); }
+.threshold-info { color: #68a068; }
+.baseline-age   { color: var(--text-faint); }
 
 .gamma-calibrating {
   padding: 3px 10px;
-  font-size: 10px;
-  font-family: monospace;
-  color: #333;
+  font-size: var(--font-size-xs);
+  font-family: var(--font-mono);
+  color: var(--text-dim);
   background: #0a0a0a;
   border-top: 1px solid #1a1a1a;
   flex-shrink: 0;
@@ -735,63 +742,63 @@ watch(specAnomalies, () => {
   display: flex;
   align-items: center;
   gap: 5px;
-  padding: 3px 10px;
-  background: #0a0a0a;
-  border-top: 1px solid #111;
-  border-bottom: 1px solid #111;
+  padding: 5px 10px;
+  background: var(--surface-0);
+  border-top: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-subtle);
   flex-shrink: 0;
 }
 .chart-label {
-  font-size: 10px;
-  font-family: monospace;
-  color: #444;
+  font-size: var(--font-size-xs);
+  font-family: var(--font-mono);
+  color: var(--text-dim);
 }
 .calibrating-label {
-  font-size: 10px;
-  font-family: monospace;
-  color: #333;
+  font-size: var(--font-size-xs);
+  font-family: var(--font-mono);
+  color: var(--text-dim);
 }
 .baseline-age-label {
-  font-size: 10px;
-  font-family: monospace;
-  color: #2a3a2a;
+  font-size: var(--font-size-xs);
+  font-family: var(--font-mono);
+  color: #68a068;
 }
 
 /* ── Shared inputs / buttons ──────────────────────────────────────────────── */
 
 .gamma-threshold-input {
   width: 48px;
-  background: #1a1a1a;
-  border: 1px solid #333;
-  color: #888;
+  background: #050808;
+  border: 1px solid var(--border-default);
+  color: var(--text-default);
   padding: 1px 4px;
-  font-family: monospace;
-  font-size: 11px;
-  border-radius: 2px;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-sm);
+  border-radius: var(--radius-sm);
   -moz-appearance: textfield;
   text-align: center;
 }
 .gamma-threshold-input::-webkit-inner-spin-button,
 .gamma-threshold-input::-webkit-outer-spin-button { opacity: 0.4; }
-.gamma-threshold-input:focus { outline: none; border-color: #555; }
+.gamma-threshold-input:focus { outline: none; border-color: var(--border-strong); }
 
 .recalibrate-btn {
-  padding: 1px 8px;
-  font-size: 10px;
-  font-family: monospace;
+  padding: 3px 8px;
+  font-size: var(--font-size-xs);
+  font-family: var(--font-mono);
   background: transparent;
-  color: #333;
-  border: 1px solid #222;
-  border-radius: 2px;
+  color: var(--text-dim);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
   cursor: pointer;
 }
-.recalibrate-btn:hover { color: #666; border-color: #444; }
+.recalibrate-btn:hover { color: var(--text-secondary); border-color: var(--border-strong); }
 .chart-recal { margin-left: auto; }
 
 .save-gamma-btn {
   padding: 1px 10px;
-  font-size: 10px;
-  font-family: monospace;
+  font-size: var(--font-size-xs);
+  font-family: var(--font-mono);
   background: #1a0000;
   color: #ff6666;
   border: 1px solid #662222;
@@ -799,26 +806,27 @@ watch(specAnomalies, () => {
   cursor: pointer;
 }
 .save-gamma-btn:hover:not(:disabled) { border-color: #ff6666; }
-.save-gamma-btn:disabled { color: #555; border-color: #333; cursor: default; }
-.save-gamma-btn.small { padding: 0 7px; font-size: 9px; }
+.save-gamma-btn:disabled { color: var(--text-muted); border-color: #333; cursor: default; }
+.save-gamma-btn.small { padding: 0 7px; font-size: var(--font-size-xxs); }
 
 .tool-btn {
-  padding: 1px 8px;
-  font-size: 10px;
-  font-family: monospace;
-  background: #1a1a1a;
-  color: #555;
-  border: 1px solid #2a2a2a;
-  border-radius: 2px;
+  padding: 3px 8px;
+  font-size: var(--font-size-xs);
+  font-family: var(--font-mono);
+  background: var(--surface-1);
+  color: var(--text-muted);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
   cursor: pointer;
 }
-.tool-btn:hover { color: #888; background: #1e1e1e; }
+.tool-btn:hover { color: var(--text-default); background: var(--surface-2); }
 
 /* ── Spectrum chart canvas ────────────────────────────────────────────────── */
 
 .spectrum-chart {
   display: block;
   width: 100%;
+  height: 120px;
   flex-shrink: 0;
   border-top: 1px solid #1a1a1a;
 }
@@ -826,6 +834,7 @@ watch(specAnomalies, () => {
 .energy-axis {
   display: block;
   width: 100%;
+  height: 20px;
   flex-shrink: 0;
 }
 
@@ -851,17 +860,17 @@ watch(specAnomalies, () => {
 }
 
 .spec-anomaly-title {
-  font-size: 10px;
-  font-family: monospace;
+  font-size: var(--font-size-xs);
+  font-family: var(--font-mono);
   font-weight: bold;
   color: #00dcb4;
-  letter-spacing: 0.08em;
+  letter-spacing: var(--letter-spaced-lg);
   flex: 1;
 }
 
 .spec-anomaly-count {
-  font-size: 10px;
-  font-family: monospace;
+  font-size: var(--font-size-xs);
+  font-family: var(--font-mono);
   color: #2a5a4a;
 }
 
@@ -873,18 +882,18 @@ watch(specAnomalies, () => {
   gap: 8px;
   padding: 2px 10px;
   border-bottom: 1px solid #0d1212;
-  font-family: monospace;
+  font-family: var(--font-mono);
 }
 .spec-anomaly-row:hover { background: #0a1510; }
 
-.sa-energy { font-size: 12px; color: #00dcb4; min-width: 80px; }
-.sa-sigma  { font-size: 11px; color: #ffaa00; min-width: 55px; }
-.sa-age    { font-size: 10px; color: #3a3a3a; flex: 1; }
+.sa-energy { font-size: var(--font-size-md); color: #00dcb4; min-width: 80px; }
+.sa-sigma  { font-size: var(--font-size-sm); color: #ffaa00; min-width: 55px; }
+.sa-age    { font-size: var(--font-size-xs); color: var(--text-dim); flex: 1; }
 
 .save-result {
   padding: 2px 10px;
-  font-size: 10px;
-  font-family: monospace;
+  font-size: var(--font-size-xs);
+  font-family: var(--font-mono);
   color: #00dcb4;
   border-top: 1px solid #0d1a1a;
 }
@@ -905,6 +914,8 @@ watch(specAnomalies, () => {
   width: 100%;
   height: 100%;
   display: block;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
 }
 .wf-overlay {
   position: absolute;
@@ -912,9 +923,9 @@ watch(specAnomalies, () => {
   right: 6px;
   display: flex;
   gap: 10px;
-  color: rgba(255,255,255,0.35);
-  font-size: 10px;
-  font-family: monospace;
+  color: var(--overlay-text-muted);
+  font-size: var(--font-size-xs);
+  font-family: var(--font-mono);
   pointer-events: none;
 }
 .alert-badge { color: #00dcb4; font-weight: bold; }

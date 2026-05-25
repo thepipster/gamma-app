@@ -21,6 +21,11 @@ DEFAULT_STREAMS = {
     "samples_saved",
     "captures_list",
     "gamma_saved",
+    "pi_sensor_data",
+    "pi_status",
+    "pi_configs",
+    "pi_rf_data",
+    "deploy_log",
 }
 
 
@@ -39,10 +44,17 @@ class WebSocketServer:
         self._control_handlers[msg_type] = handler
 
     async def publish(self, stream: str, message: dict) -> None:
-        if stream == "device_status":
-            device = message.get("device")
-            if device:
-                self._status_cache[device] = message
+        if stream in ("device_status", "pi_configs", "pi_status"):
+            # Cache latest value so new clients receive it on connect
+            if stream == "pi_configs":
+                cache_key = stream
+            elif stream == "pi_status":
+                sid = message.get("sensor_id")
+                cache_key = f"pi_status_{sid}" if sid is not None else None
+            else:
+                cache_key = message.get("device")
+            if cache_key:
+                self._status_cache[cache_key] = message
 
         subs = self._subscribers.get(stream, set())
         if not subs:

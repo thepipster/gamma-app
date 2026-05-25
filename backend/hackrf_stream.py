@@ -59,9 +59,8 @@ SDR_DRIVERS = [
 
 
 class HackRFStream:
-    def __init__(self, server, mock: bool = False) -> None:
+    def __init__(self, server) -> None:
         self.server = server
-        self.mock = mock
         self._center_freq_hz: int = CENTER_FREQ_HZ
         self._sample_rate_hz: int = SDR_DRIVERS[0]["sample_rate"]
         self._device_name: str = ""
@@ -70,7 +69,6 @@ class HackRFStream:
         self._soapy_rx: int = 1  # SoapySDR.SOAPY_SDR_RX; overwritten in _init_hardware
         self._mode: str = "unknown"
         self._rescan_event = asyncio.Event()
-        self._mock_event = asyncio.Event()
 
         # Sweep state
         self._sweep_active: bool = False
@@ -90,7 +88,6 @@ class HackRFStream:
         reg("list_captures", self._handle_list_captures)
         reg("delete_capture", self._handle_delete_capture)
         reg("scan_hardware", self._handle_scan_hardware)
-        reg("enable_mock", self._handle_enable_mock)
 
     # ── status ────────────────────────────────────────────────────────────────
 
@@ -300,10 +297,6 @@ class HackRFStream:
         logger.info("HackRF: hardware scan requested")
         self._rescan_event.set()
 
-    async def _handle_enable_mock(self, _msg: dict) -> None:
-        logger.info("HackRF: simulation requested")
-        self._mock_event.set()
-
     # ── hardware init / teardown ──────────────────────────────────────────────
 
     def _teardown_device(self) -> None:
@@ -397,9 +390,7 @@ class HackRFStream:
     # ── run modes ─────────────────────────────────────────────────────────────
 
     async def run(self) -> None:
-        if self.mock:
-            await self._run_mock()
-        elif self._init_hardware():
+        if self._init_hardware():
             self._mode = "hardware"
             await self._publish_status()
             await self._run_hardware()
@@ -409,18 +400,13 @@ class HackRFStream:
     async def _run_idle(self) -> None:
         self._mode = "unavailable"
         await self._publish_status()
-        logger.info("HackRF not found — waiting for hardware or Simulate button")
+        logger.info("HackRF not found — waiting for hardware")
         self._rescan_event.clear()
-        self._mock_event.clear()
         last_scan = time.monotonic()
 
         while True:
             try:
                 await asyncio.sleep(0.25)
-                if self._mock_event.is_set():
-                    self._mock_event.clear()
-                    await self._run_mock()
-                    return
                 now = time.monotonic()
                 explicit = self._rescan_event.is_set()
                 if explicit or now - last_scan >= RESCAN_INTERVAL_S:
@@ -512,46 +498,3 @@ class HackRFStream:
             "sweep_mode": True,
             "n_hops": n_hops,
         })
-
-    async def _run_mock(self) -> None:
-        from mock.mock_hackrf import generate_mock_fft_frame, generate_mock_sweep_frame
-
-        self._mode = "mock"
-        await self._publish_status()
-        logger.info("HackRF stream running (MOCK)")
-
-        while True:
-            try:
-                if self._sweep_active:
-                    frame = generate_mock_sweep_frame(
-                        self._sweep_start_hz,
-                        self._sweep_stop_hz,
-                        self._sample_rate_hz,
-                        FFT_SIZE,
-                    )
-                else:
-                    frame = generate_mock_fft_frame(
-                        self._center_freq_hz, self._sample_rate_hz, FFT_SIZE
-                    )
-                await self._buffer_and_publish(frame)
-
-                try:
-                    await asyncio.wait_for(
-                        self._rescan_event.wait(), timeout=POLL_INTERVAL
-                    )
-                    self._rescan_event.clear()
-                    logger.info("HackRF: attempting hardware re-detect...")
-                    if self._init_hardware():
-                        self._mode = "hardware"
-                        await self._publish_status()
-                        await self._run_hardware()
-                        return
-                    else:
-                        logger.info("HackRF: still no hardware found, staying mock")
-                        await self._publish_status()
-                except asyncio.TimeoutError:
-                    pass
-
-            except asyncio.CancelledError:
-                logger.info("Mock HackRF stream stopped")
-                return

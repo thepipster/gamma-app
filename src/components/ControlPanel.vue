@@ -176,66 +176,73 @@ const stopFrameWatch = watch(latestFrame, (frame) => {
 .control-panel {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
+  min-width: 0;
+  flex-wrap: wrap;
 }
 
 .mode-toggle {
   display: flex;
-  border: 1px solid #2a2a2a;
-  border-radius: 3px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
   overflow: hidden;
   flex-shrink: 0;
+  background: #050808;
 }
 
 .mode-toggle button {
-  padding: 3px 10px;
-  font-size: 11px;
-  font-family: monospace;
-  background: #111;
-  color: #555;
+  padding: 5px 12px;
+  font-size: var(--font-size-sm);
+  font-family: var(--font-mono);
+  background: transparent;
+  color: var(--text-muted);
   border: none;
   cursor: pointer;
   transition: background 0.1s, color 0.1s;
 }
 
 .mode-toggle button + button {
-  border-left: 1px solid #2a2a2a;
+  border-left: 1px solid var(--border-default);
 }
 
 .mode-toggle button.active {
-  background: #002a1a;
-  color: #00c864;
+  background: var(--accent-green-soft);
+  color: var(--accent-green);
 }
 
 .mode-toggle button:hover:not(.active) {
-  background: #1a1a1a;
-  color: #888;
+  background: var(--surface-2);
+  color: var(--text-default);
 }
 
 .control-group {
   display: flex;
   align-items: center;
-  gap: 5px;
-  font-family: monospace;
+  gap: 6px;
+  padding: 3px 7px;
+  background: var(--surface-1);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  font-family: var(--font-mono);
 }
 
 .control-label {
-  color: #555;
+  color: var(--text-muted);
   text-transform: uppercase;
-  letter-spacing: 0.05em;
+  letter-spacing: var(--letter-spaced-sm);
   white-space: nowrap;
-  font-size: 10px;
+  font-size: var(--font-size-xs);
 }
 
 .freq-input {
-  width: 80px;
-  background: #1a1a1a;
-  border: 1px solid #333;
-  color: #ccc;
-  padding: 3px 6px;
-  font-family: monospace;
-  font-size: 13px;
-  border-radius: 2px;
+  width: 74px;
+  background: #050808;
+  border: 1px solid transparent;
+  color: var(--text-strong);
+  padding: 2px 5px;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-lg);
+  border-radius: var(--radius-sm);
   -moz-appearance: textfield;
   transition: border-color 0.1s;
 }
@@ -247,48 +254,48 @@ const stopFrameWatch = watch(latestFrame, (frame) => {
 
 .freq-input:focus {
   outline: none;
-  border-color: #555;
+  border-color: var(--border-strong);
 }
 
 .freq-input.invalid {
-  border-color: #662222;
-  color: #cc4444;
+  border-color: rgba(255,68,68,0.45);
+  color: var(--accent-red);
 }
 
 .control-unit {
-  color: #444;
-  font-size: 11px;
+  color: var(--text-dim);
+  font-size: var(--font-size-sm);
 }
 
 .action-btn {
-  padding: 3px 10px;
-  font-size: 11px;
-  font-family: monospace;
-  background: #1a1a1a;
-  color: #888;
-  border: 1px solid #333;
-  border-radius: 2px;
+  padding: 6px 10px;
+  font-size: var(--font-size-sm);
+  font-family: var(--font-mono);
+  background: var(--surface-1);
+  color: var(--text-default);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
   cursor: pointer;
-  transition: background 0.1s, color 0.1s;
+  transition: background 0.1s, color 0.1s, border-color 0.1s;
 }
 
 .action-btn:hover {
-  background: #222;
-  color: #00c864;
-  border-color: #00c864;
+  background: var(--accent-green-soft);
+  color: var(--accent-green);
+  border-color: rgba(0,255,136,0.4);
 }
 
 .info-label {
-  color: #3a3a3a;
-  font-size: 11px;
-  font-family: monospace;
+  color: var(--text-dim);
+  font-size: var(--font-size-sm);
+  font-family: var(--font-mono);
   white-space: nowrap;
 }
 
 .error-label {
-  color: #773333;
-  font-size: 11px;
-  font-family: monospace;
+  color: #cc5555;
+  font-size: var(--font-size-sm);
+  font-family: var(--font-mono);
   white-space: nowrap;
 }
 </style>

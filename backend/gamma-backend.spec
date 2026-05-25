@@ -12,7 +12,7 @@ a = Analysis(
     ["main.py"],
     pathex=["."],
     binaries=soapy_binaries,
-    datas=soapy_data + [("mock", "mock")],
+    datas=soapy_data,
     hiddenimports=[
         "SoapySDR",
         "radiacode",

@@ -1,0 +1,450 @@
+import os
+import sys
+import numpy as np
+import time
+from typing import Any
+from models.SensorData import SensorData
+from models.Config import Config
+from utils.Database import Database
+from utils.ServerClient import ServerClient
+from utils.SystemInfo import os_info, get_hex_mac_address
+from utils.pi_agent import PiStreamAgent
+from utils.hackrf_pi import PiHackRF
+
+TS = 1.0
+SYNC_BATCH = 50
+SYNC_RETRY = 30
+HARDWARE_RETRY_S = 10
+CPS_PER_USVH = 35.0
+
+GAMMA_ANOMALY_MIN_DELTA = 20.0
+GAMMA_ANOMALY_SIGMA = 6.0
+PRESSURE_ANOMALY_DELTA = 0.5
+
+Database.connect()
+Config()
+SensorData()
+
+rc = None
+microPressure = None
+magnetometer = None
+last_rc_attempt = 0.0
+last_pressure_attempt = 0.0
+last_magnetometer_attempt = 0.0
+pressure_baseline: float | None = None
+gamma_baseline: float | None = None
+
+
+def try_connect_radiacode():
+    global rc, last_rc_attempt
+    now = time.time()
+    if now - last_rc_attempt < HARDWARE_RETRY_S:
+        return
+    last_rc_attempt = now
+    try:
+        from radiacode import RadiaCode
+
+        rc = RadiaCode()
+        print("RadiaCode connected", flush=True)
+    except Exception as e:
+        print(f"RadiaCode init error: {e}", file=sys.stderr, flush=True)
+
+
+def try_connect_pressure():
+    global microPressure, last_pressure_attempt
+    now = time.time()
+    if now - last_pressure_attempt < HARDWARE_RETRY_S:
+        return
+    last_pressure_attempt = now
+    try:
+        import qwiic_micropressure
+
+        sensor = qwiic_micropressure.QwiicMicroPressure()
+        if sensor.is_connected():
+            microPressure = sensor
+            print("Pressure sensor connected", flush=True)
+        else:
+            print(
+                f"Pressure sensor not on I2C — retrying in {HARDWARE_RETRY_S}s",
+                file=sys.stderr, flush=True,
+            )
+    except Exception as e:
+        print(f"Pressure sensor init error: {e}", file=sys.stderr, flush=True)
+
+
+def try_connect_magnetometer():
+    global magnetometer, last_magnetometer_attempt
+    now = time.time()
+    print(f"Trying magnetometer connection...", flush=True)
+    if now - last_magnetometer_attempt < HARDWARE_RETRY_S:
+        return
+    last_magnetometer_attempt = now
+    try:
+        import threading
+        import board  # type: ignore
+        import adafruit_mlx90393  # type: ignore
+
+        result: list = [None]
+        error: list = [None]
+
+        MLX90393_ADDRS = [0x0C, 0x18, 0x19, 0x1A]
+
+        def _init():
+            try:
+                i2c = board.I2C()
+                while not i2c.try_lock():
+                    pass
+                addrs = i2c.scan()
+                i2c.unlock()
+                print(f"I2C devices found: {[hex(a) for a in addrs]}", flush=True)
+                candidates = [a for a in MLX90393_ADDRS if a in addrs]
+                if not candidates:
+                    error[0] = Exception(
+                        f"MLX90393 not found (scanned: {[hex(a) for a in addrs]})"
+                    )
+                    return
+                result[0] = adafruit_mlx90393.MLX90393(i2c, address=candidates[0])
+            except Exception as e:
+                error[0] = e
+
+        t = threading.Thread(target=_init, daemon=True)
+        t.start()
+        t.join(timeout=5.0)
+        if t.is_alive():
+            print(
+                "MLX90393 init timed out (I2C bus hung?) — skipping",
+                file=sys.stderr, flush=True,
+            )
+            return
+        if error[0]:
+            raise error[0]
+        magnetometer = result[0]
+        print("MLX90393 magnetometer connected", flush=True)
+    except ImportError as e:
+        print(
+            (
+                f"MLX90393 library not available ({e}) — retrying in "
+                f"{HARDWARE_RETRY_S}s"
+            ),
+            file=sys.stderr,
+            flush=True,
+        )
+    except Exception as e:
+        print(f"MLX90393 init error: {e}", file=sys.stderr, flush=True)
+
+
+def is_anomaly(gammas: list, kPa: float, has_pressure: bool) -> bool:
+    global gamma_baseline, pressure_baseline
+    gamma_total = float(sum(count for _, count in gammas))
+    anomaly = False
+
+    if gamma_total > 0:
+        if gamma_baseline is None:
+            gamma_baseline = gamma_total
+        else:
+            gamma_delta = gamma_total - gamma_baseline
+            threshold = max(
+                GAMMA_ANOMALY_MIN_DELTA,
+                GAMMA_ANOMALY_SIGMA * max(gamma_baseline, 1.0) ** 0.5,
+            )
+            anomaly = gamma_delta > threshold
+
+    if has_pressure:
+        if pressure_baseline is None:
+            pressure_baseline = kPa
+        elif abs(kPa - pressure_baseline) > PRESSURE_ANOMALY_DELTA:
+            anomaly = True
+
+    if not anomaly:
+        if gamma_total > 0 and gamma_baseline is not None:
+            gamma_baseline = gamma_baseline * 0.98 + gamma_total * 0.02
+        if has_pressure and pressure_baseline is not None:
+            pressure_baseline = pressure_baseline * 0.99 + kPa * 0.01
+
+    return anomaly
+
+
+def read_radiacode_rates(device: Any) -> tuple[float, float]:
+    """Return (dose_rate_usvh, count_rate_cps) from the device buffer.
+
+    DoseRateDB records carry the calibrated device dose rate. RealTimeData and
+    RawData update more frequently, so use their count rate and derive dose
+    from cps instead of relying on the raw dose field units.
+    """
+    dose_rate_usvh = 0.0
+    count_rate_cps = 0.0
+
+    for item in device.data_buf() or []:
+        item_type = item.__class__.__name__
+        if hasattr(item, "count_rate"):
+            count_rate_cps = float(item.count_rate)
+        if item_type == "DoseRateDB" and hasattr(item, "dose_rate"):
+            dose_rate_usvh = float(item.dose_rate)
+
+    if dose_rate_usvh == 0.0 and count_rate_cps > 0.0:
+        dose_rate_usvh = count_rate_cps / CPS_PER_USVH
+
+    return dose_rate_usvh, count_rate_cps
+
+
+# ── Pi stream agent ───────────────────────────────────────────────────────────
+_app_host = os.environ.get("GAMMA_APP_HOST", "")
+_app_port = int(os.environ.get("GAMMA_APP_PORT", "8766"))
+_db_path = Database.conn.execute("PRAGMA database_list").fetchone()[2]
+pi_agent: PiStreamAgent | None = None
+
+if _app_host:
+    pi_agent = PiStreamAgent(app_host=_app_host, app_port=_app_port, db_path=_db_path)
+    print(f"Pi agent connecting to gamma-app at {_app_host}:{_app_port}")
+else:
+    print("GAMMA_APP_HOST not set — Pi streaming disabled; HTTP sync only")
+
+# ── HackRF sweep (if available) ───────────────────────────────────────────────
+_hackrf: PiHackRF | None = None
+_hackrf_active = False
+
+if pi_agent and PiHackRF.is_available():
+    def _publish_sensor_status() -> None:
+        if pi_agent:
+            pi_agent.update_sensors(
+                radiacode=rc is not None,
+                pressure=microPressure is not None,
+                hackrf=_hackrf_active,
+                magnetic=magnetometer is not None,
+            )
+
+    def _on_hackrf_status(active: bool) -> None:
+        global _hackrf_active
+        _hackrf_active = active
+        _publish_sensor_status()
+
+    def _on_rf_frame(frame: dict) -> None:
+        if pi_agent:
+            pi_agent.enqueue_rf(frame)
+
+    _hackrf = PiHackRF(on_frame=_on_rf_frame, on_status=_on_hackrf_status)
+    if _hackrf.start():
+        print("HackRF sweep monitor started")
+    else:
+        _hackrf = None
+
+# ── HTTP server registration ──────────────────────────────────────────────────
+info = os_info()
+server = ServerClient(hostname=info['hostname'], mac=get_hex_mac_address())
+
+sensor_id: int | None = None
+online: bool = False
+last_sync_attempt: float = 0
+
+
+def try_http_sync():
+    global sensor_id, online, last_sync_attempt
+    now = time.time()
+    if not online and (now - last_sync_attempt) < SYNC_RETRY:
+        return
+    last_sync_attempt = now
+    if not sensor_id:
+        registered = server.register()
+        if not registered:
+            online = False
+            return
+        Config.set('sensor_id', registered)
+        sensor_id = registered
+    unsynced = SensorData.find_all(
+        synced=False,
+        limit=SYNC_BATCH,
+        anomaly_only=True,
+    )
+    if not unsynced:
+        online = True
+        return
+    payload = [s.to_dict() for s in unsynced]
+    if server.post_samples(sensor_id, payload):
+        online = True
+        SensorData.mark_synced([s.id for s in unsynced])
+        print(f"HTTP synced {len(unsynced)} samples")
+    else:
+        online = False
+
+
+raw = Config.get('sensor_id')
+if raw:
+    sensor_id = int(raw)
+    print(f"Loaded sensor_id={sensor_id} from config")
+else:
+    registered = server.register()
+    if registered:
+        Config.set('sensor_id', registered)
+        sensor_id = registered
+        online = True
+        print(f"Registered with HTTP server, sensor_id={sensor_id}")
+    else:
+        print("HTTP server unreachable at startup — will retry")
+
+# ── Collection loop ───────────────────────────────────────────────────────────
+print("Starting collection loop. Press Ctrl+C to stop.")
+
+try:
+    while True:
+        rc_was = rc is not None
+        pressure_was = microPressure is not None
+        magnetometer_was = magnetometer is not None
+
+        if rc is None:
+            try_connect_radiacode()
+        if microPressure is None:
+            try_connect_pressure()
+        if magnetometer is None:
+            try_connect_magnetometer()
+
+        # print("Connected to sensors: ")
+        # print(f"  RadiaCode: {'Yes' if rc else 'No'}")
+        # print(f"  Pressure: {'Yes' if microPressure else 'No'}")
+        # print(f"  Magnetometer: {'Yes' if magnetometer else 'No'}")
+
+        if pi_agent and (
+            rc_was != (rc is not None) or
+            pressure_was != (microPressure is not None) or
+            magnetometer_was != (magnetometer is not None)
+        ):
+            pi_agent.update_sensors(
+                radiacode=rc is not None,
+                pressure=microPressure is not None,
+                hackrf=_hackrf_active,
+                magnetic=magnetometer is not None,
+            )
+
+        # Read gamma + dose
+        gammas = []
+        dose_rate_usvh = 0.0
+        count_rate_cps = 0.0
+        gamma_a0 = 0.0
+        gamma_a1 = 1.0
+        gamma_a2 = 0.0
+        gamma_channels = 1024
+
+        if rc is not None:
+            try:
+                # Dose rate from device buffer (before resetting spectrum)
+                try:
+                    dose_rate_usvh, count_rate_cps = read_radiacode_rates(rc)
+                except Exception as de:
+                    print(f"Dose read: {de}", file=sys.stderr, flush=True)
+
+                # Spectrum accumulation
+                rc.spectrum_reset()
+                time.sleep(TS)
+                spectrum = rc.spectrum()
+                counts = np.asarray(spectrum.counts)
+                gammas = [
+                    (int(i), int(counts[i]))
+                    for i in range(len(counts)) if counts[i] > 0
+                ]
+                gamma_a0 = float(getattr(spectrum, 'a0', 0.0))
+                gamma_a1 = float(getattr(spectrum, 'a1', 1.0))
+                gamma_a2 = float(getattr(spectrum, 'a2', 0.0))
+                gamma_channels = int(
+                    getattr(spectrum, 'channels', len(counts))
+                )
+                # Fallback count rate from spectrum if data_buf was empty
+                if count_rate_cps == 0.0 and gammas:
+                    count_rate_cps = (
+                        sum(c for _, c in gammas) / TS
+                    )
+            except Exception as e:
+                print(
+                    f"RadiaCode read error: {e} — will retry",
+                    file=sys.stderr, flush=True,
+                )
+                rc = None
+                time.sleep(TS)
+        else:
+            time.sleep(TS)
+
+        # Read pressure
+        kPa = 0.0
+        if microPressure is not None:
+            try:
+                kPa = microPressure.read_pressure(
+                    microPressure.kPressureKpa
+                )
+            except Exception as e:
+                print(
+                    f"Pressure read error: {e} — will retry",
+                    file=sys.stderr, flush=True,
+                )
+                microPressure = None
+
+        # Read magnetic field (MLX90393 reports microteslas)
+        mag_x = 0.0
+        mag_y = 0.0
+        mag_z = 0.0
+        if magnetometer is not None:
+            try:
+                mx, my, mz = magnetometer.magnetic
+                mag_x = float(mx)
+                mag_y = float(my)
+                mag_z = float(mz)
+            except Exception as e:
+                print(
+                    f"MLX90393 read error: {e} — will retry",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                magnetometer = None
+
+        anomaly = is_anomaly(gammas, kPa, microPressure is not None)
+
+        print(
+            f"ts={int(time.time()*1000)} "
+            f"pressure={kPa:.2f} kPa  "
+            f"gamma_bins={len(gammas)}  "
+            f"dose={dose_rate_usvh:.4f} μSv/h  "
+            f"cps={count_rate_cps:.1f}  "
+            f"mag=({mag_x:.1f},{mag_y:.1f},{mag_z:.1f}) μT",
+            flush=True,
+        )
+
+        sample = SensorData()
+        sample.timestamp = int(time.time() * 1000)
+        sample.pressure = kPa
+        sample.mag_x = mag_x
+        sample.mag_y = mag_y
+        sample.mag_z = mag_z
+        sample.gamma = gammas
+        sample.dose_rate_usvh = dose_rate_usvh
+        sample.count_rate_cps = count_rate_cps
+        sample.duration_s = TS
+        sample.a0 = gamma_a0
+        sample.a1 = gamma_a1
+        sample.a2 = gamma_a2
+        sample.n_channels = gamma_channels
+        sample.is_anomaly = anomaly
+
+        if anomaly:
+            try:
+                sample.save()
+                print(
+                    f"Anomaly stored "
+                    f"(bins={len(gammas)}, kPa={kPa:.2f})",
+                    flush=True,
+                )
+            except Exception as e:
+                print(
+                    f"DB save error: {e}", file=sys.stderr, flush=True
+                )
+
+        if pi_agent:
+            if pi_agent.connected:
+                pi_agent.enqueue(sample.to_dict())
+        else:
+            try_http_sync()
+
+except KeyboardInterrupt:
+    print("\nStopped.")
+except Exception as e:
+    print(f"Unexpected error: {e}", file=sys.stderr)
+finally:
+    if _hackrf:
+        _hackrf.stop()
+    Database.close()

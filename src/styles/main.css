@@ -1,0 +1,114 @@
+:root {
+  --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+
+  --font-size-xxs: 9px;
+  --font-size-xs: 10px;
+  --font-size-sm: 11px;
+  --font-size-md: 12px;
+  --font-size-lg: 13px;
+  --font-size-title: 14px;
+  --font-size-readout-sm: 22px;
+  --font-size-readout-md: 24px;
+  --font-size-readout-lg: 26px;
+
+  --letter-spaced-xs: 0.04em;
+  --letter-spaced-sm: 0.05em;
+  --letter-spaced-md: 0.06em;
+  --letter-spaced-lg: 0.08em;
+  --letter-spaced-xl: 0.1em;
+  --letter-spaced-title: 0.12em;
+
+  --text-primary: #d8d8d8;
+  --text-strong: #d0d0d0;
+  --text-heading: #c4c4c4;
+  --text-default: #b8b8b8;
+  --text-secondary: #a8a8a8;
+  --text-muted: #9a9a9a;
+  --text-dim: #8a8a8a;
+  --text-faint: #707070;
+  --text-log: #8e8e8e;
+
+  --overlay-text: rgba(255,255,255,0.72);
+  --overlay-text-muted: rgba(255,255,255,0.62);
+  --overlay-text-faint: rgba(255,255,255,0.58);
+
+  --bg-app: #030506;
+  --bg-shell: #070a0b;
+  --surface-0: #090d0e;
+  --surface-1: #0d1214;
+  --surface-2: #11181a;
+  --surface-raised: #121719;
+
+  --border-subtle: #161d20;
+  --border-default: #253035;
+  --border-strong: #344247;
+
+  --accent-green: #00ff88;
+  --accent-green-soft: rgba(0,255,136,0.12);
+  --accent-blue: #00aaff;
+  --accent-blue-soft: rgba(0,170,255,0.12);
+  --accent-amber: #ffa000;
+  --accent-red: #ff4444;
+
+  --radius-sm: 3px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+
+  --shadow-panel: 0 16px 40px rgba(0,0,0,0.28);
+  --focus-ring: 0 0 0 2px rgba(0,255,136,0.24);
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  background: var(--bg-app);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+}
+
+button,
+input,
+select,
+textarea {
+  color: inherit;
+}
+
+button {
+  user-select: none;
+}
+
+:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.panel-surface {
+  background: var(--surface-1);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-panel);
+}
+
+.section-title {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  font-weight: 700;
+  letter-spacing: var(--letter-spaced-lg);
+  text-transform: uppercase;
+}

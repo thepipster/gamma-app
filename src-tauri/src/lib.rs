@@ -6,7 +6,7 @@ use tauri_plugin_shell::ShellExt;
 struct BackendState(Mutex<Option<CommandChild>>);
 
 #[tauri::command]
-async fn start_backend(app: tauri::AppHandle, mock: bool) -> Result<(), String> {
+async fn start_backend(app: tauri::AppHandle) -> Result<(), String> {
     let state = app.state::<BackendState>();
     let mut guard = state.0.lock().unwrap();
 
@@ -14,16 +14,10 @@ async fn start_backend(app: tauri::AppHandle, mock: bool) -> Result<(), String> 
         return Ok(());
     }
 
-    let mut args: Vec<&str> = vec![];
-    if mock {
-        args.push("--mock");
-    }
-
     let (mut rx, child) = app
         .shell()
         .sidecar("gamma-backend")
         .map_err(|e| e.to_string())?
-        .args(&args)
         .spawn()
         .map_err(|e| e.to_string())?;
 

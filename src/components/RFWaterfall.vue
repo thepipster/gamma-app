@@ -3,15 +3,16 @@
     <!-- Frequency axis bar -->
     <canvas ref="freqAxisRef" class="freq-axis" />
 
-    <!-- Waterfall (scroll wheel to zoom) -->
+    <!-- Waterfall: 2D canvas always rendered; 3D overlay sits on top when active -->
     <div class="waterfall-wrap">
       <canvas ref="waterfallRef" class="waterfall" :width="W" :height="WF_H" />
-      <div class="wf-overlay">
+      <div class="wf-overlay" :class="{ hidden: view3d }">
         <span>{{ centerFreqMHz }} MHz</span>
         <span v-if="isZoomed" class="zoom-badge">{{ zoomLabel }}</span>
         <span v-if="anomalies.length" class="alert-badge">⚡ {{ anomalies.length }}</span>
         <span>{{ fps }} fps</span>
       </div>
+      <div v-show="view3d" ref="wf3dRef" class="wf-3d-container" />
     </div>
 
     <!-- Chart toolbar -->
@@ -20,6 +21,17 @@
       <button :class="{ active: mode === 'freq' }" @click="mode = 'freq'">Spectrum</button>
       <button :class="{ active: mode === 'energy' }" @click="mode = 'energy'">Energy</button>
       <button :class="{ active: mode === 'time' }" @click="mode = 'time'">Time</button>
+
+      <span class="chart-label" style="margin-left:10px">Palette:</span>
+      <button
+        v-for="key in PALETTE_KEYS"
+        :key="key"
+        class="palette-swatch"
+        :class="{ active: palette === key }"
+        :style="{ background: PALETTES[key].gradient }"
+        :title="PALETTES[key].label"
+        @click="palette = key"
+      />
 
       <template v-if="mode === 'energy'">
         <span class="chart-label" style="margin-left:10px">Alert:</span>
@@ -33,11 +45,28 @@
         <button class="tool-btn" @click="recalibrate" title="Reset accumulated baseline">Recalibrate</button>
       </template>
 
-      <button v-if="isZoomed" class="reset-zoom-btn" @click="resetZoom">Reset Zoom</button>
+      <button class="tool-btn view3d-btn" :class="{ active: view3d }" @click="toggle3D" title="Toggle 3D waterfall">{{ view3d ? '2D' : '3D' }}</button>
+      <button class="reset-zoom-btn" :disabled="!isZoomed" @click="resetZoom">Reset Zoom</button>
     </div>
 
     <!-- Spectrum / energy / time chart -->
     <canvas ref="chartRef" class="chart" />
+
+    <!-- Band energy / E-field chart -->
+    <div class="band-bar">
+      <span class="chart-label">E-FIELD Δ</span>
+      <span class="chart-label" style="margin-left:8px">Alert:</span>
+      <input
+        v-model.number="bandThresholdDb"
+        type="number" min="0.5" max="20" step="0.5"
+        class="threshold-input"
+        title="ΔdB above baseline to flag E-field spike"
+      />
+      <span class="chart-label">dB</span>
+      <button class="tool-btn" @click="recalibrateBand" title="Reset E-field baseline">Recalibrate</button>
+      <span v-if="bandSpiking" class="alert-badge" style="margin-left:6px">⚡ E-SPIKE</span>
+    </div>
+    <canvas ref="bandRef" class="band-chart" />
 
     <!-- Bottom tabbed panel -->
     <div class="bottom-panel">
@@ -128,8 +157,10 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted, watch } from "vue";
+import { ref, computed, nextTick, onMounted, onUnmounted, watch } from "vue";
 import { useHackRF } from "../composables/useHackRF";
+import * as THREE from "three";
+import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 
 const W = 1024;
 const AXIS_H = 28;
@@ -143,12 +174,17 @@ const ANOMALY_MERGE_FRAC = 0.005;
 const ANOMALY_DECAY_MS = 15_000;
 const MIN_AVG_FRAMES = 40;
 const BASELINE_SAVE_INTERVAL = 100;
+const BAND_H = 100;
+const BAND_BUFFER_SIZE = 600;
+const BAND_AVG_ALPHA = 0.015;
 
 const DPR = typeof window !== "undefined" ? (window.devicePixelRatio || 1) : 1;
 
 const freqAxisRef = ref<HTMLCanvasElement | null>(null);
 const waterfallRef = ref<HTMLCanvasElement | null>(null);
 const chartRef = ref<HTMLCanvasElement | null>(null);
+const view3d = ref(false);
+const wf3dRef = ref<HTMLDivElement | null>(null);
 const mode = ref<"freq" | "energy" | "time">("energy");
 const bottomTab = ref<"signals" | "history">("signals");
 
@@ -181,10 +217,57 @@ const anomaliesSorted = computed(() =>
 const lastSaveMsg = ref("");
 let lastSaveMsgTimer: ReturnType<typeof setTimeout> | null = null;
 
+const wfClickInfo = ref<{ freqHz: number; db: number; fracX: number } | null>(null);
+
+const bandRef = ref<HTMLCanvasElement | null>(null);
+const bandThresholdDb = ref(3);
+const bandSpiking = ref(false);
+let bandBuffer = new Float32Array(BAND_BUFFER_SIZE);
+let bandBufHead = 0;
+let bandBaseline: number | null = null;
+let bandBaselineFrames = 0;
+
 const {
   latestFrame, lastSave, captures,
-  setFrequency, disableSweep, saveSamples, listCaptures, deleteCapture,
+  setFrequency, enableSweep, disableSweep, saveSamples, listCaptures, deleteCapture,
 } = useHackRF();
+
+// ── Root sweep range (restored on zoom reset) ─────────────────────────────────
+
+let rootSweepHz: { start: number; stop: number } | null = null;
+let sweepDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+function scheduleSweepUpdate() {
+  if (sweepDebounceTimer) clearTimeout(sweepDebounceTimer);
+  sweepDebounceTimer = setTimeout(() => {
+    sweepDebounceTimer = null;
+    const frame = latestFrame.value;
+    if (!frame || !isZoomed.value || frame.sweep_mode === false) return;
+    const halfHz = frame.sample_rate_hz / 2;
+    const fullStart = frame.center_freq_hz - halfHz;
+    const spanHz = frame.sample_rate_hz;
+    if (!rootSweepHz) rootSweepHz = { start: fullStart, stop: fullStart + spanHz };
+    enableSweep(
+      Math.round(fullStart + zoomStart.value * spanHz),
+      Math.round(fullStart + zoomEnd.value * spanHz),
+    );
+    // Reset display zoom — hardware now sweeps this range at full width
+    zoomStart.value = 0;
+    zoomEnd.value = 1;
+  }, 300);
+}
+
+// ── 3D waterfall state ─────────────────────────────────────────────────────────
+
+const MESH_X = 256; // freq columns in 3D mesh
+const MESH_Z = 200; // time rows in 3D mesh
+let renderer3d: THREE.WebGLRenderer | null = null;
+let camera3d: THREE.PerspectiveCamera | null = null;
+let controls3d: OrbitControls | null = null;
+let scene3d: THREE.Scene | null = null;
+let mesh3d: THREE.Mesh | null = null;
+let animFrameId3d: number | null = null;
+let ro3d: ResizeObserver | null = null;
 
 // ── Running average (EMA) + baseline persistence ───────────────────────────────
 
@@ -436,24 +519,41 @@ function getHistoryRow(rowFromTop: number): Float32Array | null {
 const TIME_BUFFER = W;
 const timeBuffer: number[] = new Array(TIME_BUFFER).fill(DB_MIN);
 
-// ── Colour mapping: blue palette ───────────────────────────────────────────────
+// ── Colour palettes ────────────────────────────────────────────────────────────
+
+function buildLut(stops: Array<[number, number, number, number]>): Uint8ClampedArray {
+  const lut = new Uint8ClampedArray(256 * 3);
+  for (let i = 0; i < 256; i++) {
+    const t = i / 255;
+    let lo = stops[0], hi = stops[stops.length - 1];
+    for (let j = 0; j < stops.length - 1; j++) {
+      if (t >= stops[j][0] && t <= stops[j + 1][0]) { lo = stops[j]; hi = stops[j + 1]; break; }
+    }
+    const span = hi[0] - lo[0];
+    const s = span > 0 ? (t - lo[0]) / span : 0;
+    lut[i * 3]     = Math.round(lo[1] + s * (hi[1] - lo[1]));
+    lut[i * 3 + 1] = Math.round(lo[2] + s * (hi[2] - lo[2]));
+    lut[i * 3 + 2] = Math.round(lo[3] + s * (hi[3] - lo[3]));
+  }
+  return lut;
+}
+
+const PALETTES = {
+  blue:    { label: 'Blue',    gradient: 'linear-gradient(to right,#000,#00008b,#003cff,#00ffff,#fff)',                                             lut: buildLut([[0,0,0,0],[0.25,0,0,130],[0.5,0,60,255],[0.75,40,255,255],[1,255,255,255]]) },
+  inferno: { label: 'Inferno', gradient: 'linear-gradient(to right,#000004,#280b54,#65156e,#9f2a63,#d44842,#f57d15,#fcbb2c,#fcffa4)',               lut: buildLut([[0,0,0,4],[0.13,40,11,84],[0.25,101,21,110],[0.38,159,42,99],[0.5,212,72,66],[0.63,245,125,21],[0.75,252,187,44],[0.88,248,237,134],[1,252,255,164]]) },
+  viridis: { label: 'Viridis', gradient: 'linear-gradient(to right,#440154,#482878,#3e5189,#31688e,#35b779,#5ec962,#a6da32,#fde725)',               lut: buildLut([[0,68,1,84],[0.13,72,40,120],[0.25,62,83,160],[0.38,49,104,142],[0.5,53,183,121],[0.63,94,201,98],[0.75,166,218,50],[0.88,220,237,32],[1,253,231,37]]) },
+  turbo:   { label: 'Turbo',   gradient: 'linear-gradient(to right,#30123b,#3259de,#12c8de,#0fdc64,#bed919,#ffa500,#eb3223,#7a0403)',               lut: buildLut([[0,48,18,59],[0.1,50,92,222],[0.25,18,200,222],[0.4,15,220,100],[0.55,190,220,25],[0.7,255,165,0],[0.85,235,50,35],[1,122,4,3]]) },
+  gray:    { label: 'Gray',    gradient: 'linear-gradient(to right,#000,#fff)',                                                                     lut: buildLut([[0,0,0,0],[1,255,255,255]]) },
+} as const;
+
+type PaletteKey = keyof typeof PALETTES;
+const PALETTE_KEYS = Object.keys(PALETTES) as PaletteKey[];
+const palette = ref<PaletteKey>('blue');
+let activeLut: Uint8ClampedArray = PALETTES.blue.lut;
 
 function dbToRgb(db: number): [number, number, number] {
-  const t = Math.max(0, Math.min(1, (db + 100) / 100));
-  // Black → dark blue → blue → cyan → white
-  if (t < 0.25) {
-    const s = t / 0.25;
-    return [0, 0, Math.round(s * 130)];
-  } else if (t < 0.5) {
-    const s = (t - 0.25) / 0.25;
-    return [0, Math.round(s * 60), Math.round(130 + s * 125)];
-  } else if (t < 0.75) {
-    const s = (t - 0.5) / 0.25;
-    return [Math.round(s * 40), Math.round(60 + s * 195), 255];
-  } else {
-    const s = (t - 0.75) / 0.25;
-    return [Math.round(40 + s * 215), 255, 255];
-  }
+  const i = Math.min(255, Math.max(0, Math.round((db - DB_MIN) / (DB_MAX - DB_MIN) * 255)));
+  return [activeLut[i * 3], activeLut[i * 3 + 1], activeLut[i * 3 + 2]];
 }
 
 function niceStep(range: number, maxTicks = 8): number {
@@ -500,7 +600,7 @@ function drawFreqAxis(startHz: number, endHz: number) {
   ctx.font = "10px monospace";
   ctx.textAlign = "center";
   ctx.textBaseline = "top";
-  ctx.strokeStyle = "#555";
+  ctx.strokeStyle = "#8a8a8a";
   ctx.lineWidth = 1;
   for (let hz = firstHz; hz <= endHz; hz += stepHz) {
     const x = ((hz - startHz) / spanHz) * W;
@@ -509,7 +609,7 @@ function drawFreqAxis(startHz: number, endHz: number) {
     ctx.moveTo(Math.round(x) + 0.5, AXIS_H - 6);
     ctx.lineTo(Math.round(x) + 0.5, AXIS_H - 1);
     ctx.stroke();
-    ctx.fillStyle = "#aaa";
+    ctx.fillStyle = "#d0d0d0";
     ctx.fillText(`${(hz / 1e6).toFixed(decimals)}`, x, 3);
   }
   ctx.strokeStyle = "#444";
@@ -570,6 +670,58 @@ function drawAnomalyOverlaysOnWaterfall() {
   wfCtx.restore();
 }
 
+function drawClickMarkerOnWaterfall() {
+  if (!wfCtx || !wfClickInfo.value) return;
+  const { fracX, freqHz, db } = wfClickInfo.value;
+  const zs = zoomStart.value;
+  const ze = zoomEnd.value;
+  if (fracX < zs || fracX > ze) return;
+  const x = Math.round(((fracX - zs) / (ze - zs)) * W) + 0.5;
+
+  wfCtx.save();
+  wfCtx.strokeStyle = "rgba(255,200,0,0.9)";
+  wfCtx.lineWidth = 1;
+  wfCtx.setLineDash([4, 3]);
+  wfCtx.beginPath();
+  wfCtx.moveTo(x, 0); wfCtx.lineTo(x, WF_H);
+  wfCtx.stroke();
+  wfCtx.setLineDash([]);
+
+  const freqStr = freqHz >= 1e9 ? `${(freqHz / 1e9).toFixed(4)} GHz` : `${(freqHz / 1e6).toFixed(3)} MHz`;
+  const label = `${freqStr}  ${db.toFixed(1)} dB`;
+  wfCtx.font = "11px monospace";
+  const tw = wfCtx.measureText(label).width;
+  const lx = x > W / 2 ? x - 10 - tw : x + 10;
+  const ly = 32;
+  wfCtx.fillStyle = "rgba(0,0,0,0.65)";
+  wfCtx.fillRect(lx - 3, ly - 2, tw + 6, 15);
+  wfCtx.fillStyle = "#ffc800";
+  wfCtx.textAlign = "left";
+  wfCtx.textBaseline = "top";
+  wfCtx.fillText(label, lx, ly);
+  wfCtx.restore();
+}
+
+function onWaterfallClick(e: MouseEvent) {
+  const canvas = waterfallRef.value;
+  if (!canvas || !latestFrame.value) return;
+  const frame = latestFrame.value;
+  const rect = canvas.getBoundingClientRect();
+  const fracInView = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+  const viewSpan = zoomEnd.value - zoomStart.value;
+  const specFrac = zoomStart.value + fracInView * viewSpan;
+  const startHz = frame.center_freq_hz - frame.sample_rate_hz / 2;
+  const freqHz = startHz + specFrac * frame.sample_rate_hz;
+  const binIdx = Math.max(0, Math.min(frame.bins.length - 1, Math.floor(specFrac * frame.bins.length)));
+  const db = frame.bins[binIdx] as number;
+
+  if (wfClickInfo.value && Math.abs(wfClickInfo.value.fracX - specFrac) < 0.005) {
+    wfClickInfo.value = null;
+  } else {
+    wfClickInfo.value = { freqHz, db, fracX: specFrac };
+  }
+}
+
 function paintWaterfallRow(
   rowOffset: number,
   bins: Float32Array | readonly number[],
@@ -596,6 +748,7 @@ function incrementalWaterfallUpdate(bins: readonly number[]) {
   wfCtx.putImageData(wfImageData, 0, 0);
   drawWaterfallTimeAxis();
   drawAnomalyOverlaysOnWaterfall();
+  drawClickMarkerOnWaterfall();
 }
 
 function reRenderWaterfallFromHistory() {
@@ -618,6 +771,7 @@ function reRenderWaterfallFromHistory() {
   wfCtx.putImageData(wfImageData, 0, 0);
   drawWaterfallTimeAxis();
   drawAnomalyOverlaysOnWaterfall();
+  drawClickMarkerOnWaterfall();
 }
 
 // ── Chart drawing ──────────────────────────────────────────────────────────────
@@ -637,7 +791,7 @@ function drawChartBackground(ctx: CanvasRenderingContext2D) {
     ctx.beginPath();
     ctx.moveTo(0, Math.round(y) + 0.5); ctx.lineTo(W, Math.round(y) + 0.5);
     ctx.stroke();
-    ctx.fillStyle = "#444";
+  ctx.fillStyle = "#8a8a8a";
     ctx.fillText(`${db}`, 4, y);
   }
   ctx.strokeStyle = "#333";
@@ -698,8 +852,9 @@ function drawSpectrumChart(bins: readonly number[]) {
   ctx.stroke();
 
   drawAnomalyMarkersOnChart(ctx, zoomStart.value, zoomEnd.value);
+  drawDragRect(ctx);
 
-  ctx.fillStyle = "#555";
+  ctx.fillStyle = "#9a9a9a";
   ctx.font = "10px monospace";
   ctx.textBaseline = "top";
   ctx.textAlign = "right";
@@ -719,7 +874,7 @@ function drawEnergyChart(bins: readonly number[]) {
       const y = dbToY(Math.max(DB_MIN, Math.min(DB_MAX, bins[idx])), CHART_H);
       if (x === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
     }
-    ctx.strokeStyle = "rgba(0,160,255,0.18)";
+    ctx.strokeStyle = "rgba(0,160,255,0.55)";
     ctx.lineWidth = 1;
     ctx.stroke();
 
@@ -750,7 +905,7 @@ function drawEnergyChart(bins: readonly number[]) {
       );
       if (x === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
     }
-    ctx.strokeStyle = "rgba(255,60,0,0.35)";
+    ctx.strokeStyle = "rgba(255,60,0,0.75)";
     ctx.lineWidth = 1;
     ctx.setLineDash([4, 4]);
     ctx.stroke();
@@ -758,14 +913,15 @@ function drawEnergyChart(bins: readonly number[]) {
   }
 
   drawAnomalyMarkersOnChart(ctx, zoomStart.value, zoomEnd.value);
+  drawDragRect(ctx);
 
-  ctx.fillStyle = "#777";
+  ctx.fillStyle = "#a8a8a8";
   ctx.font = "10px monospace";
   ctx.textBaseline = "top";
   ctx.textAlign = "right";
   ctx.fillText("avg", W - 4, 3);
   if (avgFrameCount < MIN_AVG_FRAMES && avgFrameCount > 0) {
-    ctx.fillStyle = "#555";
+    ctx.fillStyle = "#9a9a9a";
     ctx.textAlign = "left";
     ctx.fillText(`calibrating… ${avgFrameCount}/${MIN_AVG_FRAMES}`, 36, 3);
   }
@@ -791,7 +947,7 @@ function drawTimeChart() {
   ctx.lineWidth = 1;
   ctx.stroke();
 
-  ctx.fillStyle = "#555";
+  ctx.fillStyle = "#9a9a9a";
   ctx.font = "10px monospace";
   ctx.textBaseline = "top";
   ctx.textAlign = "left";
@@ -804,7 +960,7 @@ function drawTimeChart() {
     ctx.fillText(`@ ${fmtFreq(selAnomaly.freqHz)}`, 4, 3);
   } else {
     ctx.textAlign = "left";
-    ctx.fillStyle = "#555";
+    ctx.fillStyle = "#9a9a9a";
     ctx.fillText("peak", 4, 3);
   }
 }
@@ -812,6 +968,10 @@ function drawTimeChart() {
 // ── Zoom ───────────────────────────────────────────────────────────────────────
 
 function resetZoom() {
+  if (sweepDebounceTimer) { clearTimeout(sweepDebounceTimer); sweepDebounceTimer = null; }
+  if (rootSweepHz) {
+    enableSweep(Math.round(rootSweepHz.start), Math.round(rootSweepHz.stop));
+  }
   zoomStart.value = 0;
   zoomEnd.value = 1;
 }
@@ -833,6 +993,317 @@ function onWheelZoom(e: WheelEvent) {
   zoomEnd.value = Math.min(1, newEnd);
 }
 
+// ── Drag-to-rectangle zoom ─────────────────────────────────────────────────────
+
+const isDragging = ref(false);
+const dragAnchor = ref(0);
+const dragCurrent = ref(0);
+
+function drawDragRect(ctx: CanvasRenderingContext2D) {
+  if (!isDragging.value) return;
+  const span = Math.abs(dragCurrent.value - dragAnchor.value);
+  if (span < 0.005) return;
+  const left = Math.min(dragAnchor.value, dragCurrent.value) * W;
+  const width = span * W;
+  ctx.save();
+  ctx.fillStyle = "rgba(0,170,255,0.08)";
+  ctx.fillRect(left, 0, width, CHART_H);
+  ctx.strokeStyle = "rgba(0,170,255,0.7)";
+  ctx.lineWidth = 1;
+  ctx.setLineDash([4, 3]);
+  ctx.strokeRect(left + 0.5, 0.5, width - 1, CHART_H - 1);
+  ctx.restore();
+}
+
+function redrawChart() {
+  const frame = latestFrame.value;
+  if (!frame) return;
+  const zoomedBins = getZoomedBins(frame.bins);
+  if (mode.value === "freq") drawSpectrumChart(zoomedBins);
+  else if (mode.value === "energy") drawEnergyChart(zoomedBins);
+}
+
+function onChartMouseDown(e: MouseEvent) {
+  if (mode.value === "time") return;
+  const canvas = chartRef.value!;
+  const rect = canvas.getBoundingClientRect();
+  dragAnchor.value = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+  dragCurrent.value = dragAnchor.value;
+  isDragging.value = true;
+  window.addEventListener("mousemove", onWindowMouseMove);
+  window.addEventListener("mouseup", onWindowMouseUp);
+}
+
+function onWindowMouseMove(e: MouseEvent) {
+  const canvas = chartRef.value;
+  if (!canvas) return;
+  const rect = canvas.getBoundingClientRect();
+  dragCurrent.value = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+  redrawChart();
+}
+
+function onWindowMouseUp() {
+  window.removeEventListener("mousemove", onWindowMouseMove);
+  window.removeEventListener("mouseup", onWindowMouseUp);
+  isDragging.value = false;
+  const minFrac = Math.min(dragAnchor.value, dragCurrent.value);
+  const maxFrac = Math.max(dragAnchor.value, dragCurrent.value);
+  if (maxFrac - minFrac < 0.01) {
+    redrawChart();
+    return;
+  }
+  const curSpan = zoomEnd.value - zoomStart.value;
+  const newStart = zoomStart.value + minFrac * curSpan;
+  const newEnd = zoomStart.value + maxFrac * curSpan;
+  zoomStart.value = newStart;
+  zoomEnd.value = newEnd;
+}
+
+// ── 3D waterfall ──────────────────────────────────────────────────────────────
+
+function update3DMesh() {
+  if (!mesh3d) return;
+  const geo = mesh3d.geometry;
+  const pos = geo.attributes.position as THREE.BufferAttribute;
+  const col = geo.attributes.color as THREE.BufferAttribute;
+  const posArr = pos.array as Float32Array;
+  const colArr = col.array as Float32Array;
+
+  for (let row = 0; row < MESH_Z; row++) {
+    // row 0 = oldest (far), row MESH_Z-1 = newest (near camera)
+    const histRow = getHistoryRow(MESH_Z - 1 - row);
+    for (let c = 0; c < MESH_X; c++) {
+      const vi = row * MESH_X + c;
+      const db = histRow
+        ? (histRow[Math.floor((c / MESH_X) * histRow.length)] ?? DB_MIN)
+        : DB_MIN;
+      posArr[vi * 3 + 1] = Math.max(0, (db - DB_MIN) / (DB_MAX - DB_MIN)) * 0.55;
+      const [r, g, b] = dbToRgb(db);
+      colArr[vi * 3] = r / 255;
+      colArr[vi * 3 + 1] = g / 255;
+      colArr[vi * 3 + 2] = b / 255;
+    }
+  }
+  pos.needsUpdate = true;
+  col.needsUpdate = true;
+}
+
+function init3D() {
+  const container = wf3dRef.value;
+  if (!container) return;
+
+  const cw = container.clientWidth || W;
+  const ch = container.clientHeight || WF_H;
+
+  scene3d = new THREE.Scene();
+  scene3d.background = new THREE.Color(0x000000);
+  scene3d.fog = new THREE.FogExp2(0x000000, 0.4);
+
+  camera3d = new THREE.PerspectiveCamera(45, cw / ch, 0.01, 20);
+  camera3d.position.set(0, 1.1, 2.0);
+
+  renderer3d = new THREE.WebGLRenderer({ antialias: true });
+  renderer3d.setSize(cw, ch);
+  renderer3d.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  container.appendChild(renderer3d.domElement);
+
+  controls3d = new OrbitControls(camera3d, renderer3d.domElement);
+  controls3d.enableDamping = true;
+  controls3d.dampingFactor = 0.07;
+  controls3d.target.set(0, 0.1, 0);
+  controls3d.maxPolarAngle = Math.PI * 0.85;
+  controls3d.update();
+
+  // Surface geometry: MESH_X columns (freq) × MESH_Z rows (time)
+  const geo = new THREE.PlaneGeometry(2, 2, MESH_X - 1, MESH_Z - 1);
+  geo.rotateX(-Math.PI / 2); // lay flat in XZ plane
+
+  const vertCount = MESH_X * MESH_Z;
+  const colors = new Float32Array(vertCount * 3);
+  geo.setAttribute("color", new THREE.BufferAttribute(colors, 3).setUsage(THREE.DynamicDrawUsage));
+  (geo.attributes.position as THREE.BufferAttribute).setUsage(THREE.DynamicDrawUsage);
+
+  const mat = new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide });
+  mesh3d = new THREE.Mesh(geo, mat);
+  scene3d.add(mesh3d);
+
+  // Subtle grid on the floor
+  const grid = new THREE.GridHelper(2, 16, 0x111111, 0x111111);
+  grid.position.y = -0.002;
+  scene3d.add(grid);
+
+  update3DMesh();
+
+  function animate3d() {
+    animFrameId3d = requestAnimationFrame(animate3d);
+    controls3d!.update();
+    renderer3d!.render(scene3d!, camera3d!);
+  }
+  animate3d();
+
+  ro3d = new ResizeObserver(() => {
+    if (!renderer3d || !camera3d || !container) return;
+    const w = container.clientWidth;
+    const h = container.clientHeight;
+    if (w && h) {
+      renderer3d.setSize(w, h);
+      camera3d.aspect = w / h;
+      camera3d.updateProjectionMatrix();
+    }
+  });
+  ro3d.observe(container);
+}
+
+function dispose3D() {
+  ro3d?.disconnect();
+  ro3d = null;
+  if (animFrameId3d !== null) { cancelAnimationFrame(animFrameId3d); animFrameId3d = null; }
+  controls3d?.dispose();
+  controls3d = null;
+  if (renderer3d) {
+    renderer3d.domElement.parentNode?.removeChild(renderer3d.domElement);
+    renderer3d.dispose();
+    renderer3d = null;
+  }
+  if (mesh3d) {
+    mesh3d.geometry.dispose();
+    (mesh3d.material as THREE.Material).dispose();
+    mesh3d = null;
+  }
+  scene3d = null;
+  camera3d = null;
+}
+
+function toggle3D() {
+  view3d.value = !view3d.value;
+}
+
+watch(view3d, (is3d) => {
+  if (is3d) {
+    nextTick(() => init3D());
+  } else {
+    dispose3D();
+  }
+});
+
+// ── Band energy / E-field ──────────────────────────────────────────────────────
+
+function updateBandEnergy(bins: readonly number[]) {
+  let sum = 0;
+  for (let i = 0; i < bins.length; i++) sum += Math.pow(10, (bins[i] as number) / 10);
+  const bandDb = 10 * Math.log10(Math.max(1e-30, sum / bins.length));
+
+  if (bandBaseline === null) {
+    bandBaseline = bandDb;
+    bandBaselineFrames = 1;
+  } else {
+    bandBaseline = BAND_AVG_ALPHA * bandDb + (1 - BAND_AVG_ALPHA) * bandBaseline;
+    bandBaselineFrames++;
+  }
+
+  const delta = bandBaselineFrames < MIN_AVG_FRAMES ? 0 : bandDb - bandBaseline;
+  bandBuffer[bandBufHead] = delta;
+  bandBufHead = (bandBufHead + 1) % BAND_BUFFER_SIZE;
+  bandSpiking.value = delta > bandThresholdDb.value;
+}
+
+function drawBandEnergyChart() {
+  const canvas = bandRef.value;
+  if (!canvas) return;
+  const ctx = getHiDpiCtx(canvas);
+  const w = W;
+  const h = BAND_H;
+
+  ctx.fillStyle = "#060606";
+  ctx.fillRect(0, 0, w, h);
+
+  const thresh = bandThresholdDb.value;
+  let maxAbs = thresh * 2;
+  for (let i = 0; i < BAND_BUFFER_SIZE; i++) {
+    const v = Math.abs(bandBuffer[i]);
+    if (v > maxAbs) maxAbs = v;
+  }
+  const yScale = maxAbs > 0 ? (h / 2 - 6) / maxAbs : 1;
+  const midY = h / 2;
+  const threshY = midY - thresh * yScale;
+
+  // Baseline zero line
+  ctx.strokeStyle = "#2a2a1a";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(0, midY + 0.5); ctx.lineTo(w, midY + 0.5);
+  ctx.stroke();
+
+  // Threshold line
+  ctx.strokeStyle = "rgba(255,60,0,0.45)";
+  ctx.lineWidth = 1;
+  ctx.setLineDash([4, 4]);
+  ctx.beginPath();
+  ctx.moveTo(0, threshY + 0.5); ctx.lineTo(w, threshY + 0.5);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  if (bandBaselineFrames < MIN_AVG_FRAMES) {
+    ctx.fillStyle = "#8a8a8a";
+    ctx.font = "10px monospace";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillText(`calibrating… ${bandBaselineFrames}/${MIN_AVG_FRAMES}`, 8, midY);
+    return;
+  }
+
+  // Spike fill: clip to region above threshold, fill data polygon down to bottom
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, w, threshY);
+  ctx.clip();
+  ctx.beginPath();
+  for (let i = 0; i < BAND_BUFFER_SIZE; i++) {
+    const x = (i / (BAND_BUFFER_SIZE - 1)) * w;
+    const idx = (bandBufHead + i) % BAND_BUFFER_SIZE;
+    const y = midY - bandBuffer[idx] * yScale;
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.lineTo(w, h);
+  ctx.lineTo(0, h);
+  ctx.closePath();
+  ctx.fillStyle = "rgba(255,40,0,0.18)";
+  ctx.fill();
+  ctx.restore();
+
+  // Signal line — colour shifts red when spiking
+  const latestIdx = (bandBufHead - 1 + BAND_BUFFER_SIZE) % BAND_BUFFER_SIZE;
+  const latestDelta = bandBuffer[latestIdx];
+  ctx.beginPath();
+  for (let i = 0; i < BAND_BUFFER_SIZE; i++) {
+    const x = (i / (BAND_BUFFER_SIZE - 1)) * w;
+    const idx = (bandBufHead + i) % BAND_BUFFER_SIZE;
+    const y = Math.max(2, Math.min(h - 2, midY - bandBuffer[idx] * yScale));
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.strokeStyle = latestDelta > thresh ? "rgba(255,80,0,0.9)" : "rgba(0,200,80,0.7)";
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  // Labels
+  ctx.font = "9px monospace";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "top";
+  ctx.fillStyle = "rgba(255,60,0,0.5)";
+  ctx.fillText(`+${thresh.toFixed(1)} dB`, 4, threshY - 11);
+  ctx.textAlign = "right";
+  ctx.fillStyle = latestDelta > thresh ? "#ff5533" : "#336633";
+  ctx.fillText(`Δ${latestDelta >= 0 ? "+" : ""}${latestDelta.toFixed(2)} dB`, w - 4, 2);
+}
+
+function recalibrateBand() {
+  bandBaseline = null;
+  bandBaselineFrames = 0;
+  bandBuffer.fill(0);
+  bandBufHead = 0;
+  bandSpiking.value = false;
+}
+
 // ── Lifecycle ──────────────────────────────────────────────────────────────────
 
 onMounted(() => {
@@ -842,6 +1313,7 @@ onMounted(() => {
     wfImageData = wfCtx!.createImageData(W, WF_H);
     for (let i = 3; i < wfImageData.data.length; i += 4) wfImageData.data[i] = 255;
     wf.addEventListener("wheel", onWheelZoom, { passive: false });
+    wf.addEventListener("click", onWaterfallClick);
   }
 
   // HiDPI setup for text-heavy canvases
@@ -855,12 +1327,27 @@ onMounted(() => {
     ch.width = W * DPR;
     ch.height = CHART_H * DPR;
     ch.addEventListener("wheel", onWheelZoom, { passive: false });
+    ch.addEventListener("mousedown", onChartMouseDown);
+  }
+
+  const bd = bandRef.value;
+  if (bd) {
+    bd.width = W * DPR;
+    bd.height = BAND_H * DPR;
+    drawBandEnergyChart();
   }
 });
 
 onUnmounted(() => {
   waterfallRef.value?.removeEventListener("wheel", onWheelZoom);
+  waterfallRef.value?.removeEventListener("click", onWaterfallClick);
   chartRef.value?.removeEventListener("wheel", onWheelZoom);
+  chartRef.value?.removeEventListener("mousedown", onChartMouseDown);
+  window.removeEventListener("mousemove", onWindowMouseMove);
+  window.removeEventListener("mouseup", onWindowMouseUp);
+  rootSweepHz = null;
+  if (sweepDebounceTimer) clearTimeout(sweepDebounceTimer);
+  dispose3D();
   if (lastSaveMsgTimer) clearTimeout(lastSaveMsgTimer);
   // Persist baseline on unload
   if (avgBins && lastBaselineCenterHz) {
@@ -904,6 +1391,16 @@ watch(latestFrame, (frame) => {
   else if (mode.value === "energy") drawEnergyChart(zoomedBins);
   else drawTimeChart();
 
+  if (wfClickInfo.value) {
+    const binIdx = Math.max(0, Math.min(frame.bins.length - 1, Math.floor(wfClickInfo.value.fracX * frame.bins.length)));
+    wfClickInfo.value = { ...wfClickInfo.value, db: frame.bins[binIdx] as number };
+  }
+
+  if (view3d.value) update3DMesh();
+
+  updateBandEnergy(frame.bins);
+  drawBandEnergyChart();
+
   fpsCounter++;
   const now = performance.now();
   if (now - lastFpsTime >= 1000) {
@@ -914,6 +1411,9 @@ watch(latestFrame, (frame) => {
 });
 
 watch([zoomStart, zoomEnd], () => {
+  // Schedule hardware sweep update 300ms after zoom settles
+  if (isZoomed.value) scheduleSweepUpdate();
+
   reRenderWaterfallFromHistory();
   timeBuffer.fill(DB_MIN);
   const frame = latestFrame.value;
@@ -939,11 +1439,20 @@ watch(mode, () => {
   else drawTimeChart();
 });
 
+watch(wfClickInfo, () => {
+  if (!wfCtx || !wfImageData) return;
+  wfCtx.putImageData(wfImageData, 0, 0);
+  drawWaterfallTimeAxis();
+  drawAnomalyOverlaysOnWaterfall();
+  drawClickMarkerOnWaterfall();
+});
+
 watch([anomalies, selectedId], () => {
   if (!wfCtx || !wfImageData) return;
   wfCtx.putImageData(wfImageData, 0, 0);
   drawWaterfallTimeAxis();
   drawAnomalyOverlaysOnWaterfall();
+  drawClickMarkerOnWaterfall();
   const frame = latestFrame.value;
   if (!frame) return;
   const zoomedBins = getZoomedBins(frame.bins);
@@ -955,6 +1464,17 @@ watch([anomalies, selectedId], () => {
 const centerFreqMHz = computed(() =>
   latestFrame.value ? (latestFrame.value.center_freq_hz / 1e6).toFixed(3) : "---"
 );
+
+watch(palette, (p) => {
+  activeLut = PALETTES[p].lut;
+  reRenderWaterfallFromHistory();
+  if (view3d.value) update3DMesh();
+  const frame = latestFrame.value;
+  if (!frame) return;
+  const zoomedBins = getZoomedBins(frame.bins);
+  if (mode.value === "freq") drawSpectrumChart(zoomedBins);
+  else if (mode.value === "energy") drawEnergyChart(zoomedBins);
+});
 </script>
 
 <style scoped>
@@ -963,7 +1483,8 @@ const centerFreqMHz = computed(() =>
   flex-direction: column;
   flex: 1;
   background: #000;
-  border: 1px solid #333;
+  border: 1px solid var(--border-default);
+  box-shadow: var(--shadow-panel);
   min-height: 0;
   overflow: hidden;
 }
@@ -989,15 +1510,29 @@ const centerFreqMHz = computed(() =>
   cursor: crosshair;
 }
 
+.wf-3d-container {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+}
+.wf-3d-container canvas {
+  display: block;
+  width: 100% !important;
+  height: 100% !important;
+}
+.wf-overlay.hidden {
+  display: none;
+}
+
 .wf-overlay {
   position: absolute;
   top: 6px;
   right: 10px;
   display: flex;
   gap: 14px;
-  color: rgba(255,255,255,0.55);
-  font-size: 11px;
-  font-family: monospace;
+  color: var(--overlay-text);
+  font-size: var(--font-size-sm);
+  font-family: var(--font-mono);
   pointer-events: none;
 }
 
@@ -1007,77 +1542,102 @@ const centerFreqMHz = computed(() =>
 .chart-bar {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
-  padding: 4px 8px;
-  background: #0a0a0a;
-  border-top: 1px solid #1e1e1e;
-  border-bottom: 1px solid #1e1e1e;
+  padding: 6px 8px;
+  background: var(--surface-0);
+  border-top: 1px solid var(--border-default);
+  border-bottom: 1px solid var(--border-default);
   flex-shrink: 0;
 }
 
 .chart-label {
-  font-size: 11px;
-  font-family: monospace;
-  color: #444;
+  font-size: var(--font-size-sm);
+  font-family: var(--font-mono);
+  color: var(--text-secondary);
 }
 
-.chart-bar button {
+.chart-bar button,
+.band-bar button {
   padding: 2px 10px;
-  font-size: 11px;
-  font-family: monospace;
-  background: #1a1a1a;
-  color: #555;
-  border: 1px solid #2a2a2a;
-  border-radius: 2px;
+  font-size: var(--font-size-sm);
+  font-family: var(--font-mono);
+  background: var(--surface-1);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
   cursor: pointer;
   transition: background 0.1s, color 0.1s;
 }
 
-.chart-bar button:hover:not(.active):not(.reset-zoom-btn):not(.tool-btn) {
-  background: #222;
-  color: #888;
+.chart-bar button:hover:not(.active):not(.reset-zoom-btn):not(.tool-btn),
+.band-bar button:hover:not(.tool-btn) {
+  background: var(--surface-2);
+  color: var(--text-heading);
 }
 
 .chart-bar button.active {
-  background: #001a2a;
-  color: #00aaff;
-  border-color: #00aaff;
+  background: var(--accent-blue-soft);
+  color: var(--accent-blue);
+  border-color: rgba(0,170,255,0.5);
 }
 
 .tool-btn {
-  color: #666 !important;
-  border-color: #2a2a2a !important;
+  color: var(--text-default) !important;
+  border-color: var(--border-default) !important;
 }
 .tool-btn:hover {
-  color: #aaa !important;
-  background: #1e1e1e !important;
+  color: var(--text-strong) !important;
+  background: var(--surface-2) !important;
+}
+.view3d-btn.active {
+  color: #00cc88 !important;
+  border-color: #00cc88 !important;
+  background: #001a10 !important;
 }
 
+.palette-swatch {
+  width: 38px;
+  height: 14px;
+  padding: 0;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: border-color 0.12s, transform 0.12s;
+  flex-shrink: 0;
+}
+.palette-swatch:hover { border-color: #666; transform: scaleY(1.25); }
+.palette-swatch.active { border: 2px solid #00aaff; }
+
 .reset-zoom-btn {
-  margin-left: auto;
   color: #ffcc00 !important;
   border-color: #554400 !important;
 }
-.reset-zoom-btn:hover {
+.reset-zoom-btn:hover:not(:disabled) {
   background: #221a00 !important;
   border-color: #ffcc00 !important;
+}
+.reset-zoom-btn:disabled {
+  color: var(--text-muted) !important;
+  border-color: #2a2a2a !important;
+  cursor: default;
 }
 
 .threshold-input {
   width: 44px;
-  background: #1a1a1a;
-  border: 1px solid #333;
-  color: #ccc;
+  background: #050808;
+  border: 1px solid var(--border-default);
+  color: var(--text-strong);
   padding: 2px 4px;
-  font-family: monospace;
-  font-size: 12px;
-  border-radius: 2px;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-md);
+  border-radius: var(--radius-sm);
   -moz-appearance: textfield;
   text-align: center;
 }
 .threshold-input::-webkit-inner-spin-button,
 .threshold-input::-webkit-outer-spin-button { opacity: 0.4; }
-.threshold-input:focus { outline: none; border-color: #555; }
+.threshold-input:focus { outline: none; border-color: var(--border-strong); }
 
 .chart {
   display: block;
@@ -1085,6 +1645,24 @@ const centerFreqMHz = computed(() =>
   height: 210px;
   flex-shrink: 0;
   cursor: crosshair;
+}
+
+.band-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  background: var(--surface-0);
+  border-top: 1px solid var(--border-default);
+  border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.band-chart {
+  display: block;
+  width: 100%;
+  height: 100px;
+  flex-shrink: 0;
 }
 
 /* ── Bottom panel ──────────────────────────────────────────────────────────── */
@@ -1109,19 +1687,19 @@ const centerFreqMHz = computed(() =>
 
 .panel-tabs button {
   padding: 3px 12px;
-  font-size: 10px;
-  font-family: monospace;
+  font-size: var(--font-size-xs);
+  font-family: var(--font-mono);
   font-weight: bold;
-  letter-spacing: 0.08em;
+  letter-spacing: var(--letter-spaced-lg);
   background: transparent;
-  color: #444;
+  color: var(--text-dim);
   border: none;
   border-right: 1px solid #1a1a1a;
   cursor: pointer;
   transition: color 0.1s;
 }
 
-.panel-tabs button:hover { color: #666; }
+.panel-tabs button:hover { color: var(--text-secondary); }
 .panel-tabs button.active { color: #00aaff; border-bottom: 2px solid #00aaff; }
 
 .tab-count {
@@ -1130,7 +1708,7 @@ const centerFreqMHz = computed(() =>
   color: #000;
   border-radius: 8px;
   padding: 0 5px;
-  font-size: 9px;
+  font-size: var(--font-size-xxs);
   margin-left: 4px;
   font-weight: bold;
 }
@@ -1138,21 +1716,21 @@ const centerFreqMHz = computed(() =>
 .tab-spacer { flex: 1; }
 
 .calibrating-label {
-  font-size: 10px;
-  font-family: monospace;
-  color: #444;
+  font-size: var(--font-size-xs);
+  font-family: var(--font-mono);
+  color: var(--text-dim);
   padding: 0 8px;
 }
 
 .baseline-age-label {
-  font-size: 10px;
-  font-family: monospace;
-  color: #2a4a2a;
+  font-size: var(--font-size-xs);
+  font-family: var(--font-mono);
+  color: #68a068;
   padding: 0 8px;
 }
 
 .small-btn {
-  font-size: 10px !important;
+  font-size: var(--font-size-xs) !important;
   padding: 2px 8px !important;
   border: 1px solid #222 !important;
   border-radius: 2px;
@@ -1167,9 +1745,9 @@ const centerFreqMHz = computed(() =>
 
 .empty-state {
   padding: 10px 12px;
-  font-size: 11px;
-  font-family: monospace;
-  color: #333;
+  font-size: var(--font-size-sm);
+  font-family: var(--font-mono);
+  color: var(--text-dim);
 }
 
 /* ── Signals tab ───────────────────────────────────────────────────────────── */
@@ -1188,14 +1766,14 @@ const centerFreqMHz = computed(() =>
 .anomaly-row:hover { background: #0f0f0f; }
 .anomaly-row.selected { background: #001220; border-left: 2px solid #00aaff; }
 
-.a-freq   { font-size: 12px; font-family: monospace; color: #ccc; min-width: 110px; }
-.a-excess { font-size: 11px; font-family: monospace; color: #ffaa00; min-width: 60px; }
-.a-age    { font-size: 10px; font-family: monospace; color: #444; flex: 1; }
+.a-freq   { font-size: var(--font-size-md); font-family: var(--font-mono); color: #ccc; min-width: 110px; }
+.a-excess { font-size: var(--font-size-sm); font-family: var(--font-mono); color: #ffaa00; min-width: 60px; }
+.a-age    { font-size: var(--font-size-xs); font-family: var(--font-mono); color: var(--text-dim); flex: 1; }
 
 .save-btn, .tune-btn {
   padding: 1px 8px;
-  font-size: 10px;
-  font-family: monospace;
+  font-size: var(--font-size-xs);
+  font-family: var(--font-mono);
   border-radius: 2px;
   cursor: pointer;
   transition: background 0.1s, color 0.1s;
@@ -1208,7 +1786,7 @@ const centerFreqMHz = computed(() =>
   border-color: #004466;
 }
 .save-btn:hover:not(:disabled) { background: #00192e; border-color: #00aaff; }
-.save-btn.saving { color: #555; border-color: #333; cursor: default; }
+.save-btn.saving { color: var(--text-muted); border-color: #333; cursor: default; }
 .save-btn.saved  { color: #00cc66; border-color: #006633; cursor: default; }
 
 .tune-btn {
@@ -1220,16 +1798,16 @@ const centerFreqMHz = computed(() =>
 
 .detail-hint {
   padding: 3px 10px;
-  font-size: 10px;
-  font-family: monospace;
-  color: #2a4a2a;
+  font-size: var(--font-size-xs);
+  font-family: var(--font-mono);
+  color: #68a068;
   border-top: 1px solid #111;
 }
 
 .save-result {
   padding: 3px 10px;
-  font-size: 10px;
-  font-family: monospace;
+  font-size: var(--font-size-xs);
+  font-family: var(--font-mono);
   color: #00aaff;
   background: #00080e;
   border-top: 1px solid #1a1a1a;
@@ -1246,18 +1824,18 @@ const centerFreqMHz = computed(() =>
   gap: 10px;
   padding: 3px 10px;
   border-bottom: 1px solid #111;
-  font-family: monospace;
+  font-family: var(--font-mono);
 }
 .capture-row:hover { background: #0f0f0f; }
 
-.c-freq { font-size: 12px; color: #aaa; min-width: 110px; }
-.c-time { font-size: 10px; color: #555; flex: 1; }
-.c-size { font-size: 10px; color: #3a3a3a; min-width: 50px; text-align: right; }
+.c-freq { font-size: var(--font-size-md); color: var(--text-strong); min-width: 110px; }
+.c-time { font-size: var(--font-size-xs); color: var(--text-muted); flex: 1; }
+.c-size { font-size: var(--font-size-xs); color: var(--text-dim); min-width: 50px; text-align: right; }
 
 .del-btn {
   padding: 1px 7px;
-  font-size: 11px;
-  font-family: monospace;
+  font-size: var(--font-size-sm);
+  font-family: var(--font-mono);
   background: transparent;
   color: #442222;
   border: 1px solid #331111;

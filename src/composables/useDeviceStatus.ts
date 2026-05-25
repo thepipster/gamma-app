@@ -2,7 +2,7 @@ import { ref, readonly } from "vue";
 import { useWebSocket } from "./useWebSocket";
 import type { DeviceStatusMessage } from "../types/protocol";
 
-export type HardwareMode = "mock" | "hardware" | "unavailable" | "unknown";
+export type HardwareMode = "hardware" | "unavailable" | "unknown";
 
 const WS_URL = "ws://localhost:8765";
 
@@ -39,10 +39,6 @@ export function useDeviceStatus() {
     scanTimeout = setTimeout(() => { scanning.value = false; }, 8000);
   }
 
-  function enableMock() {
-    ws.send({ type: "enable_mock" });
-  }
-
   return {
     hackrfMode: readonly(hackrfMode),
     hackrfName: readonly(hackrfName),
@@ -50,6 +46,5 @@ export function useDeviceStatus() {
     radiacodeMode: readonly(radiacodeMode),
     scanning: readonly(scanning),
     scanHardware,
-    enableMock,
   };
 }

@@ -1,19 +1,32 @@
 <template>
   <div class="app-layout">
     <header class="app-header">
-      <h1>UAP Gamma Detector</h1>
-      <ControlPanel />
+      <div class="brand-block">
+        <span class="brand-kicker">Sensor Console</span>
+        <h1>UAP Gamma Detector</h1>
+      </div>
+
+      <nav class="page-nav">
+        <button
+          v-for="p in PAGES"
+          :key="p.id"
+          class="nav-btn"
+          :class="{ active: page === p.id }"
+          @click="page = p.id"
+        >{{ p.label }}</button>
+      </nav>
+
+      <div class="command-strip">
+        <ControlPanel />
+      </div>
     </header>
 
     <main class="app-main">
-      <section class="rf-section">
-        <h2>RF Spectrum — HackRF One</h2>
-        <RFWaterfall />
-      </section>
-      <section class="gamma-section">
-        <h2>Gamma — Radiacode 110</h2>
-        <GammaPanel />
-      </section>
+      <HomePage  v-show="page === 'home'"  />
+      <RFPage    v-show="page === 'rf'"    />
+      <GammaPage v-show="page === 'gamma'" />
+      <PressurePage v-show="page === 'pressure'" />
+      <MagneticPage v-show="page === 'magnetic'" />
     </main>
 
     <footer>
@@ -23,26 +36,38 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted } from "vue";
+import { ref, onMounted } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import RFWaterfall from "./components/RFWaterfall.vue";
-import GammaPanel from "./components/GammaPanel.vue";
-import StatusBar from "./components/StatusBar.vue";
+import HomePage  from "./pages/HomePage.vue";
+import RFPage    from "./pages/RFPage.vue";
+import GammaPage from "./pages/GammaPage.vue";
+import PressurePage from "./pages/PressurePage.vue";
+import MagneticPage from "./pages/MagneticPage.vue";
+import StatusBar    from "./components/StatusBar.vue";
 import ControlPanel from "./components/ControlPanel.vue";
 
+const PAGES = [
+  { id: "home",  label: "Home"  },
+  { id: "rf",    label: "RF"    },
+  { id: "gamma", label: "Gamma" },
+  { id: "pressure", label: "Pressure" },
+  { id: "magnetic", label: "Magnetic" },
+] as const;
+
+type PageId = typeof PAGES[number]["id"];
+const page = ref<PageId>("home");
+
 onMounted(async () => {
-  // If a backend is already running (dev mode), skip spawning the sidecar.
   const alreadyUp = await new Promise<boolean>((resolve) => {
     const ws = new WebSocket("ws://localhost:8765");
     const t = setTimeout(() => { ws.close(); resolve(false); }, 500);
-    ws.onopen = () => { clearTimeout(t); ws.close(); resolve(true); };
+    ws.onopen  = () => { clearTimeout(t); ws.close(); resolve(true);  };
     ws.onerror = () => { clearTimeout(t); ws.close(); resolve(false); };
   });
 
   if (!alreadyUp) {
-    const mock = import.meta.env.VITE_MOCK_BACKEND === "true";
     try {
-      await invoke("start_backend", { mock });
+      await invoke("start_backend");
     } catch (e) {
       console.error("Failed to start backend:", e);
     }
@@ -51,62 +76,107 @@ onMounted(async () => {
 </script>
 
 <style>
-*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
-html, body, #app { height: 100%; background: #000; color: #ccc; font-family: sans-serif; }
-
 .app-layout {
   display: flex;
   flex-direction: column;
   height: 100vh;
   overflow: hidden;
+  background:
+    linear-gradient(180deg, rgba(0,255,136,0.035), transparent 26%),
+    var(--bg-app);
 }
+
+/* ── Header ──────────────────────────────────────────────────────────────── */
+
 .app-header {
   display: flex;
   align-items: center;
-  gap: 24px;
-  padding: 8px 16px;
-  background: #0a0a0a;
-  border-bottom: 1px solid #1e1e1e;
+  gap: 14px;
+  padding: 10px 14px;
+  background: color-mix(in srgb, var(--bg-shell), #000 18%);
+  border-bottom: 1px solid var(--border-default);
   flex-shrink: 0;
 }
+
+.brand-block {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 176px;
+}
+
+.brand-kicker {
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xxs);
+  letter-spacing: var(--letter-spaced-lg);
+  text-transform: uppercase;
+}
+
 h1 {
-  font-size: 15px;
+  font-size: var(--font-size-title);
   font-weight: 600;
-  color: #00ff88;
-  letter-spacing: 0.12em;
+  color: var(--accent-green);
+  letter-spacing: var(--letter-spaced-title);
   text-transform: uppercase;
   white-space: nowrap;
 }
-h2 {
-  font-size: 11px;
-  color: #555;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  margin-bottom: 6px;
+
+/* ── Page navigation ─────────────────────────────────────────────────────── */
+
+.page-nav {
+  display: flex;
+  gap: 2px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  padding: 2px;
+  background: var(--surface-0);
   flex-shrink: 0;
 }
+
+.nav-btn {
+  padding: 5px 16px;
+  background: transparent;
+  border: none;
+  border-radius: var(--radius-sm);
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-sm);
+  cursor: pointer;
+  letter-spacing: var(--letter-spaced-md);
+  text-transform: uppercase;
+  transition: color 0.1s, background 0.1s;
+}
+.nav-btn:hover:not(.active) { color: var(--text-default); background: var(--surface-2); }
+.nav-btn.active { color: #00150c; background: var(--accent-green); font-weight: 700; }
+
+.command-strip {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  margin-left: auto;
+  padding: 5px;
+  background: var(--surface-0);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-lg);
+}
+
+/* ── Main content ────────────────────────────────────────────────────────── */
+
 .app-main {
   flex: 1;
   display: flex;
-  gap: 10px;
-  padding: 10px;
+  padding: 12px;
   overflow: hidden;
   min-height: 0;
 }
-.rf-section {
-  flex: 2;
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  min-height: 0;
-}
-.gamma-section {
+
+/* Each page component fills the main area */
+.app-main > * {
   flex: 1;
-  display: flex;
-  flex-direction: column;
-  min-width: 280px;
-  max-width: 420px;
   min-height: 0;
+  min-width: 0;
 }
+
 footer { flex-shrink: 0; }
 </style>

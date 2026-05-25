@@ -2,9 +2,8 @@
 gamma-backend entry point.
 
 Usage:
-    python main.py [--mock] [--port PORT]
+    python main.py [--port PORT]
 
-    --mock   Run with synthetic data; no hardware required
     --port   WebSocket listen port (default 8765)
 """
 import argparse
@@ -29,6 +28,9 @@ if _conda_prefix:
 from ws_server import WebSocketServer  # noqa: E402
 from hackrf_stream import HackRFStream  # noqa: E402
 from radiacode_stream import RadiacodeStream  # noqa: E402
+from pi_receiver import PiReceiver  # noqa: E402
+from pi_config import PiConfigStore  # noqa: E402
+from pi_deployer import PiDeployer  # noqa: E402
 
 logging.basicConfig(
     level=logging.INFO,
@@ -39,7 +41,6 @@ logger = logging.getLogger("main")
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="gamma-backend")
-    p.add_argument("--mock", action="store_true", help="Use mock hardware")
     p.add_argument("--port", type=int, default=8765)
     return p.parse_args()
 
@@ -47,8 +48,72 @@ def parse_args() -> argparse.Namespace:
 async def main() -> None:
     args = parse_args()
     server = WebSocketServer(port=args.port)
-    hackrf = HackRFStream(server=server, mock=args.mock)
-    radiacode = RadiacodeStream(server=server, mock=args.mock)
+    hackrf = HackRFStream(server=server)
+    radiacode = RadiacodeStream(server=server)
+    pi_receiver = PiReceiver(ws_server=server)
+    pi_store = PiConfigStore()
+    deployer = PiDeployer(publish=server.publish)
+
+    async def _publish_configs() -> None:
+        await server.publish("pi_configs", {
+            "type": "pi_configs",
+            "configs": pi_store.all(),
+        })
+
+    async def _handle_get_pi_configs(_msg: dict) -> None:
+        await _publish_configs()
+
+    async def _handle_save_pi_config(msg: dict) -> None:
+        saved = pi_store.save(msg.get("config", {}))
+        logger.info("Saved Pi config: %s", saved.get("name"))
+        await _publish_configs()
+
+    async def _handle_delete_pi_config(msg: dict) -> None:
+        pi_store.delete(msg.get("id", ""))
+        await _publish_configs()
+
+    async def _handle_deploy_pi(msg: dict) -> None:
+        pi_id = msg.get("id", "")
+        config = pi_store.get(pi_id)
+        if not config:
+            embedded = msg.get("config")
+            if embedded:
+                config = pi_store.save(embedded)
+                logger.info("deploy_pi: saved embedded config for %s", pi_id)
+            else:
+                logger.warning("deploy_pi: unknown id %s and no embedded config", pi_id)
+                await server.publish("deploy_log", {
+                    "type": "deploy_log",
+                    "pi_id": pi_id,
+                    "line": "Error: Pi config not found. Re-open Pi Manager to re-sync.",
+                    "level": "failed",
+                })
+                return
+        asyncio.create_task(deployer.deploy(config))
+
+    async def _handle_test_pi_connection(msg: dict) -> None:
+        pi_id = msg.get("id", "")
+        config = pi_store.get(pi_id)
+        if not config:
+            embedded = msg.get("config")
+            if embedded:
+                config = pi_store.save(embedded)
+                logger.info("test_pi_connection: saved embedded config for %s", pi_id)
+            else:
+                await server.publish("deploy_log", {
+                    "type": "deploy_log",
+                    "pi_id": pi_id,
+                    "line": "Error: Pi config not found.",
+                    "level": "failed",
+                })
+                return
+        asyncio.create_task(deployer.test_connection(config))
+
+    server.register_control_handler("get_pi_configs", _handle_get_pi_configs)
+    server.register_control_handler("save_pi_config", _handle_save_pi_config)
+    server.register_control_handler("delete_pi_config", _handle_delete_pi_config)
+    server.register_control_handler("deploy_pi", _handle_deploy_pi)
+    server.register_control_handler("test_pi_connection", _handle_test_pi_connection)
 
     loop = asyncio.get_event_loop()
 
@@ -64,6 +129,8 @@ async def main() -> None:
         tg.create_task(server.serve())
         tg.create_task(hackrf.run())
         tg.create_task(radiacode.run())
+        tg.create_task(pi_receiver.serve())
+        tg.create_task(_publish_configs())  # push saved configs to first connected clients
 
 
 if __name__ == "__main__":

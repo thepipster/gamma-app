@@ -1,6 +1,13 @@
 # UAP Gamma Detector
 
-A desktop application for real-time RF and gamma radiation monitoring to help identify and record anomalies associated with UAP (Unidentified Aerial Phenomena). Interfaces with a **HackRF One** SDR and a **Radiacode 110** gamma sensor, displaying a live RF waterfall and gamma dose/spectrum panel.
+A desktop application for real-time RF and gamma radiation monitoring to help identify and record anomalies associated with UAP (Unidentified Aerial Phenomena). Interfaces with a **HackRF One** SDR and a **Radiacode 110** gamma sensor, displaying a live RF waterfall, gamma dose/spectrum panel, and an E-field band-energy chart.
+
+## Documentation
+
+| Document | Contents |
+|---|---|
+| [docs/methodology.md](docs/methodology.md) | Detection hypothesis, anomaly detection algorithms, capture format |
+| [docs/signal-processing.md](docs/signal-processing.md) | SDR pipeline, FFT, EMA, waterfall rendering, performance |
 
 ---
 
@@ -31,13 +38,12 @@ A desktop application for real-time RF and gamma radiation monitoring to help id
 │  main.py — asyncio.TaskGroup                               │
 │   ├─ ws_server.py       pub/sub WebSocket fan-out          │
 │   ├─ hackrf_stream.py   SoapySDR → FFT → rf_fft frames    │
-│   │   └─ mock/mock_hackrf.py      (fallback)              │
-│   └─ radiacode_stream.py  Radiacode 110 USB poller        │
-│       └─ mock/mock_radiacode.py   (fallback)              │
+│   ├─ radiacode_stream.py  Radiacode 110 USB poller        │
+│   └─ pi_receiver.py     Remote Pi sensor ingest           │
 └─────────────────────────────────────────────────────────────┘
          │                          │
-   HackRF One (USB)        Radiacode 110 (USB)
-   SoapySDR driver         radiacode pip library
+   HackRF / RTL-SDR (USB)  3-4 remote Raspberry Pi nodes
+   SoapySDR driver         Radiacode + optional SDR sensors
 ```
 
 ### Key design decisions
@@ -56,21 +62,31 @@ A desktop application for real-time RF and gamma radiation monitoring to help id
 
 **Server → Client**
 ```jsonc
-{"type":"rf_fft",        "ts":1234567890.1, "center_freq_hz":915000000, "sample_rate_hz":8000000, "bins":[...1024 dBFS values...], "len":1024}
-{"type":"gamma_dose",    "ts":..., "dose_rate_usvh":0.123, "dose_total_usvh":5.0}
-{"type":"gamma_spectrum","ts":..., "channels":1024, "counts":[...]}
+{"type":"rf_fft",        "ts":1234567890.1, "center_freq_hz":915000000, "sample_rate_hz":8000000,
+ "bins":[...1024 dBFS values...], "len":1024, "sweep_mode":false}
+{"type":"gamma_dose",    "ts":..., "dose_rate_usvh":0.123, "count_rate":7.2, "dose_total_usvh":5.0}
+{"type":"gamma_spectrum","ts":..., "channels":1024, "counts":[...], "a0":0,"a1":3.0,"a2":0.001, "duration_s":1.0}
+{"type":"device_status", "device":"hackrf"|"radiacode", "mode":"hardware"|"unavailable"}
+{"type":"samples_saved", "filename":"anomaly_915000kHz_...", "n_frames":1200, "duration_s":60.0}
+{"type":"captures_list", "captures":[{"filename":"...","freq_hz":915000000,"unix_ts":...,"size_bytes":...}]}
 ```
 
 **Client → Server**
 ```jsonc
 {"type":"set_frequency",  "freq_hz":915000000}
 {"type":"set_sample_rate","rate_hz":8000000}
-{"type":"subscribe",      "streams":["rf_fft","gamma_dose","gamma_spectrum"]}
+{"type":"set_sweep",      "enabled":true, "start_hz":400000000, "stop_hz":1200000000}
+{"type":"set_sweep",      "enabled":false}
+{"type":"save_samples",   "anomaly_freq_hz":915000000, "label":"optional"}
+{"type":"list_captures"}
+{"type":"delete_capture", "filename":"anomaly_915000kHz_1718000000.npz"}
+{"type":"scan_hardware"}
+{"type":"subscribe",      "streams":["rf_fft","gamma_dose","gamma_spectrum","device_status"]}
 ```
 
 ### Graceful degradation
 
-Both hardware streams detect missing devices at startup and silently fall back to synthetic mock data. The `StatusBar` reflects which streams are live. Pass `--mock` to the backend to force mock mode regardless of what is plugged in.
+Hardware streams report `unavailable` when a local device is absent and continue rescanning. Remote Pi nodes reconnect automatically, replay stored samples after intermittent network drops, and remain visible in the UI so a temporary Wi-Fi loss does not erase context.
 
 ---
 
@@ -83,12 +99,11 @@ Both hardware streams detect missing devices at startup and silently fall back t
 - **Rust** (stable, ≥ 1.88) — install via [rustup](https://rustup.rs)
 - **conda** (Miniforge / Mambaforge recommended) — required for SoapySDR Python bindings; pip alone is not sufficient
 
-### Hardware (optional for development)
+### Hardware
 
-- **HackRF One** — connected via USB. No additional drivers needed on macOS.
-- **Radiacode 110** — connected via USB-C. No additional drivers needed on macOS.
-
-Both devices are optional — the app runs fully on mock data without any hardware attached.
+- **HackRF One** or compatible RTL-SDR — connected locally over USB or attached to a remote Pi.
+- **Radiacode 110** — attached to remote Raspberry Pi nodes for gamma monitoring.
+- **3-4 Raspberry Pi nodes** — deployed as remote sensor agents for distributed gamma/RF collection.
 
 ---
 
@@ -141,13 +156,13 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 rustup update stable
 ```
 
-**3. Python environment — mock / Radiacode-only (no conda required)**
+**3. Python environment — Radiacode / remote Pi only (no conda required)**
 
-The dev script auto-creates a venv on first run:
+The dev script auto-creates a venv on first run. Local SDR support still needs the conda environment below because SoapySDR is not pip-installable.
 
 ```bash
-npm run backend:dev -- --mock
-# Creates backend/.venv and installs: websockets numpy scipy radiacode
+npm run backend:dev
+# Creates backend/.venv and installs: websockets numpy scipy radiacode msgpack
 ```
 
 **4. Python environment — full HackRF hardware support**
@@ -181,11 +196,7 @@ Run the Python backend and the Tauri dev server in separate terminals. The app d
 **Terminal 1 — Python backend**
 
 ```bash
-# With real hardware (auto-detects both devices, falls back to mock if absent):
 npm run backend:dev
-
-# Force mock mode (no hardware required):
-npm run backend:dev -- --mock
 ```
 
 You can verify the backend is running:
@@ -201,17 +212,6 @@ npm run tauri:dev
 ```
 
 A native window opens at 1400×900 with full HMR. The frontend connects to `ws://localhost:8765` and starts rendering data immediately.
-
-### Environment variables
-
-Create `.env.development.local` to override defaults:
-
-```bash
-# Tell the sidecar to use mock data when Tauri spawns it automatically
-VITE_MOCK_BACKEND=true
-```
-
----
 
 ## Building for distribution
 
@@ -245,14 +245,20 @@ Output is in `src-tauri/target/release/bundle/`:
 
 ```
 gamma-app/
+├── docs/
+│   ├── methodology.md          Detection hypothesis, algorithms, capture format
+│   └── signal-processing.md   SDR pipeline, FFT, EMA, rendering, performance
+│
 ├── backend/                    Python sidecar source
-│   ├── main.py                 Entry point (asyncio, --mock / --port flags)
+│   ├── main.py                 Entry point (asyncio, --port flag)
 │   ├── ws_server.py            WebSocket pub/sub server
 │   ├── hackrf_stream.py        HackRF One → SoapySDR → FFT → rf_fft frames
 │   ├── radiacode_stream.py     Radiacode 110 USB poller
-│   ├── mock/
-│   │   ├── mock_hackrf.py      Synthetic FFT frames (noise + drifting carriers)
-│   │   └── mock_radiacode.py   Synthetic dose/spectrum (Cs-137 background)
+│   ├── pi_receiver.py          Remote Pi WebSocket receiver + replay status
+│   ├── pi_config.py            Remote Pi configuration store
+│   ├── pi_deployer.py          Pi agent deployment and connection tests
+│   ├── captures/               RF anomaly .npz files (auto-created)
+│   ├── gamma_captures/         Gamma anomaly .npz files (auto-created)
 │   ├── requirements.txt
 │   ├── requirements-dev.txt    + pyinstaller
 │   └── gamma-backend.spec      PyInstaller build spec
@@ -260,14 +266,21 @@ gamma-app/
 ├── src/                        Vue 3 frontend
 │   ├── App.vue                 Root layout, sidecar lifecycle
 │   ├── components/
-│   │   ├── RFWaterfall.vue     Canvas2D scrolling waterfall, blue→red colormap
-│   │   ├── GammaPanel.vue      Dose rate + energy spectrum bar chart
+│   │   ├── RFWaterfall.vue     Waterfall (2D/3D), spectrum, energy, E-field charts
+│   │   │                         • Scrolling waterfall with 5 colour palettes
+│   │   │                         • Per-bin EMA anomaly detection
+│   │   │                         • Band-energy (E-field) ΔdB chart
+│   │   │                         • Drag-to-zoom + hardware sweep sync
+│   │   │                         • Click marker, anomaly list, capture save
+│   │   ├── GammaPanel.vue      Dose rate gauge + energy spectrum bar chart
 │   │   ├── StatusBar.vue       Live device connection status
-│   │   └── ControlPanel.vue    Frequency and sample rate controls
+│   │   └── ControlPanel.vue    Frequency, sample rate, sweep controls
 │   ├── composables/
 │   │   ├── useWebSocket.ts     Auto-reconnecting WebSocket base
-│   │   ├── useHackRF.ts        RF stream consumer + setFrequency/setSampleRate
-│   │   └── useRadiacode.ts     Gamma stream consumer
+│   │   ├── useHackRF.ts        RF stream consumer + command senders
+│   │   ├── useRadiacode.ts     Gamma stream consumer
+│   │   ├── usePiSensors.ts     Remote Pi gamma/RF stream tracking
+│   │   └── useDeviceStatus.ts  Device mode tracking (hardware/unavailable)
 │   └── types/protocol.ts       TypeScript types for all WebSocket messages
 │
 ├── src-tauri/
@@ -310,12 +323,12 @@ npm run backend:dev -- --port 8766
 ```
 
 **SoapySDR import fails in Python**
-SoapySDR must be installed via conda-forge (not pip). Ensure you are inside the `gamma-backend` conda env:
+Local SDR support requires SoapySDR from conda-forge. Ensure you are inside the `gamma-backend` conda env:
 ```bash
 conda activate gamma-backend
 python -c "import SoapySDR; print('OK')"
 ```
-If you only need mock mode or the Radiacode sensor, SoapySDR is not required — use `--mock`.
+Remote Pi gamma monitoring and Radiacode-only workflows can run from the local venv without SoapySDR.
 
 **PyInstaller build fails on SoapySDR plugin**
 SoapySDR loads device plugins (`.so` files) from a runtime directory. If the bundled binary can't find the HackRF plugin, set:

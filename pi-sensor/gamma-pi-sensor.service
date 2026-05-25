@@ -1,0 +1,22 @@
+[Unit]
+Description=Gamma Pi Sensor Data Collection Service
+After=network.target
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=mike
+Group=plugdev
+SupplementaryGroups=plugdev i2c dialout gpio
+WorkingDirectory=/home/mike/gamma-pi-sensor/src
+Environment=PATH=/home/mike/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStartPre=/bin/sleep 10
+ExecStart=/home/mike/gamma-pi-sensor/venv/bin/python /home/mike/gamma-pi-sensor/src/main.py
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

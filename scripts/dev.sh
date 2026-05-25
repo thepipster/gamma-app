@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Run the Python backend in dev mode (without Tauri).
 # Usage:
-#   ./scripts/dev.sh           # real hardware
-#   ./scripts/dev.sh --mock    # mock data (no hardware required)
+#   ./scripts/dev.sh
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -32,8 +31,8 @@ find_conda_bin() {
 }
 
 # --- Python resolution (priority order) --------------------------------------
-# 1. gamma-backend conda env (has SoapySDR — needed for real HackRF)
-# 2. Local .venv (auto-created, no SoapySDR — mock + Radiacode only)
+# 1. gamma-backend conda env (has SoapySDR — needed for local SDR devices)
+# 2. Local .venv (auto-created, Radiacode + remote Pi support only)
 
 CONDA_BIN="$(find_conda_bin 2>/dev/null || true)"
 

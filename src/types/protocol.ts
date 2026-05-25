@@ -36,7 +36,7 @@ export interface GammaSpectrumMessage {
 export interface DeviceStatusMessage {
   type: "device_status";
   device: "hackrf" | "radiacode";
-  mode: "mock" | "hardware" | "unavailable";
+  mode: "hardware" | "unavailable";
   name?: string;
   max_sample_rate_hz?: number;
 }
@@ -73,6 +73,72 @@ export interface GammaSavedMessage {
   error?: string;
 }
 
+// Pi sensor frame: [channel_index, count] pairs (sparse)
+export type GammaBin = [number, number];
+
+export interface PiSensorFrame {
+  srcId: number;
+  timestamp: number;         // Unix ms
+  pressure: number;          // kPa
+  humidity?: number;
+  temp?: number;
+  mag_x?: number;
+  mag_y?: number;
+  mag_z?: number;
+  gamma: GammaBin[];
+  // Radiacode live fields (present when hardware is connected)
+  dose_rate_usvh?: number;
+  count_rate_cps?: number;
+  duration_s?: number;
+  a0?: number;               // energy calibration: keV = a0 + a1*ch + a2*ch²
+  a1?: number;
+  a2?: number;
+  n_channels?: number;
+}
+
+export interface PiSensorDataMessage {
+  type: "pi_sensor_data";
+  sensor_id: number;
+  hostname: string;
+  is_replay: boolean;
+  last_seen_ms?: number;
+  data: PiSensorFrame;
+}
+
+export interface PiSensors {
+  radiacode: boolean;
+  pressure: boolean;
+  hackrf: boolean;
+  magnetic?: boolean;
+}
+
+export interface PiRfFrame {
+  ts: number;
+  start_hz: number;
+  stop_hz: number;
+  bins: number[];
+  len: number;
+}
+
+export interface PiRfDataMessage {
+  type: "pi_rf_data";
+  sensor_id: number;
+  hostname: string;
+  last_seen_ms?: number;
+  data: PiRfFrame;
+}
+
+export interface PiStatusMessage {
+  type: "pi_status";
+  sensor_id: number;
+  hostname: string;
+  connected: boolean;
+  replaying: boolean;
+  replay_count?: number;
+  last_seen_ms?: number;
+  sensors: PiSensors;
+}
+
 export type ServerMessage =
   | RfFftFrame
   | GammaDoseMessage
@@ -80,7 +146,10 @@ export type ServerMessage =
   | DeviceStatusMessage
   | SamplesSavedMessage
   | CapturesListMessage
-  | GammaSavedMessage;
+  | GammaSavedMessage
+  | PiSensorDataMessage
+  | PiRfDataMessage
+  | PiStatusMessage;
 
 // === Client → Server ===
 
@@ -101,10 +170,6 @@ export interface SubscribeCommand {
 
 export interface ScanHardwareCommand {
   type: "scan_hardware";
-}
-
-export interface EnableMockCommand {
-  type: "enable_mock";
 }
 
 export interface SetSweepCommand {
@@ -134,6 +199,13 @@ export interface SaveGammaCommand {
   label?: string;
 }
 
+// Pi management commands
+export interface GetPiConfigsCommand { type: "get_pi_configs" }
+export interface SavePiConfigCommand  { type: "save_pi_config";  config: PiConfig }
+export interface DeletePiConfigCommand { type: "delete_pi_config"; id: string }
+export interface DeployPiCommand      { type: "deploy_pi";      id: string }
+export interface TestPiConnectionCommand { type: "test_pi_connection"; id: string }
+
 export type ClientCommand =
   | SetFrequencyCommand
   | SetSampleRateCommand
@@ -144,4 +216,35 @@ export type ClientCommand =
   | SaveGammaCommand
   | SubscribeCommand
   | ScanHardwareCommand
-  | EnableMockCommand;
+  | GetPiConfigsCommand
+  | SavePiConfigCommand
+  | DeletePiConfigCommand
+  | DeployPiCommand
+  | TestPiConnectionCommand;
+
+// Pi config shape (mirrors pi_config.py)
+export interface PiConfig {
+  id?: string;
+  name: string;
+  host: string;
+  user: string;
+  auth: "key" | "password";
+  key_path: string;
+  password: string;
+  app_host: string;
+  app_port: number;
+}
+
+export interface PiConfigsMessage {
+  type: "pi_configs";
+  configs: PiConfig[];
+}
+
+export type DeployLogLevel = "info" | "warn" | "error" | "done" | "failed";
+
+export interface DeployLogMessage {
+  type: "deploy_log";
+  pi_id: string;
+  line: string;
+  level: DeployLogLevel;
+}

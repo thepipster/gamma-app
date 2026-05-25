@@ -8,6 +8,7 @@ export function useWebSocket(url: string, reconnectDelayMs = 2000) {
   let ws: WebSocket | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   const messageHandlers = new Set<(data: unknown) => void>();
+  const openHandlers = new Set<() => void>();
 
   function connect() {
     status.value = "connecting";
@@ -16,6 +17,7 @@ export function useWebSocket(url: string, reconnectDelayMs = 2000) {
     ws.onopen = () => {
       status.value = "connected";
       lastError.value = null;
+      openHandlers.forEach((h) => h());
     };
 
     ws.onmessage = (event: MessageEvent) => {
@@ -54,6 +56,11 @@ export function useWebSocket(url: string, reconnectDelayMs = 2000) {
     return () => messageHandlers.delete(handler);
   }
 
+  function onOpen(handler: () => void): () => void {
+    openHandlers.add(handler);
+    return () => openHandlers.delete(handler);
+  }
+
   function disconnect() {
     if (reconnectTimer) clearTimeout(reconnectTimer);
     reconnectTimer = null;
@@ -70,6 +77,7 @@ export function useWebSocket(url: string, reconnectDelayMs = 2000) {
     lastError: readonly(lastError),
     send,
     onMessage,
+    onOpen,
     disconnect,
   };
 }
