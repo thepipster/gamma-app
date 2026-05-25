@@ -90,7 +90,7 @@
 
     <!-- Waterfall — newest row scrolls in at top -->
     <div class="waterfall-wrap">
-      <canvas ref="waterfallRef" class="waterfall" :width="W" :height="WF_H" />
+      <canvas ref="waterfallRef" class="waterfall" />
       <div class="wf-overlay">
         <span>γ waterfall</span>
         <span v-if="specAnomalies.length" class="alert-badge">⚡ {{ specAnomalies.length }}</span>
@@ -101,7 +101,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch, onMounted } from "vue";
+import { ref, computed, watch, onMounted, onUnmounted } from "vue";
 import { useRadiacode } from "../composables/useRadiacode";
 import { useWebSocket } from "../composables/useWebSocket";
 import type { SaveGammaCommand } from "../types/protocol";
@@ -109,7 +109,6 @@ import type { SaveGammaCommand } from "../types/protocol";
 const W      = 512;
 const SPEC_H = 120;
 const AXIS_H = 20;
-const WF_H   = 400;
 
 const DPR = typeof window !== "undefined" ? (window.devicePixelRatio || 1) : 1;
 
@@ -589,6 +588,26 @@ function drawAxis(channels: number, a0: number, a1: number, a2: number) {
 
 let wfCtx: CanvasRenderingContext2D | null = null;
 let wfImageData: ImageData | null = null;
+let wfBufW = 0;
+let wfBufH = 0;
+let wfRo: ResizeObserver | null = null;
+
+function resizeWaterfall() {
+  const el = waterfallRef.value;
+  if (!el) return;
+  const dpr  = window.devicePixelRatio || 1;
+  const rect = el.getBoundingClientRect();
+  const w    = Math.round(rect.width  * dpr);
+  const h    = Math.round(rect.height * dpr);
+  if (w < 4 || h < 4) return;   // hidden (display:none) — preserve buffer
+  if (w === wfBufW && h === wfBufH) return;
+  wfBufW = w; wfBufH = h;
+  el.width  = w;
+  el.height = h;
+  wfCtx      = el.getContext("2d");
+  wfImageData = wfCtx!.createImageData(w, h);
+  for (let i = 3; i < wfImageData.data.length; i += 4) wfImageData.data[i] = 255;
+}
 
 onMounted(() => {
   const sp = spectrumRef.value;
@@ -602,15 +621,17 @@ onMounted(() => {
     ax.style.height = AXIS_H + "px";
   }
 
-  const wf = waterfallRef.value;
-  if (!wf) return;
-  wfCtx = wf.getContext("2d");
-  wfImageData = wfCtx!.createImageData(W, WF_H);
-  for (let i = 3; i < wfImageData.data.length; i += 4) wfImageData.data[i] = 255;
+  resizeWaterfall();
+  wfRo = new ResizeObserver(resizeWaterfall);
+  if (waterfallRef.value) wfRo.observe(waterfallRef.value);
+});
+
+onUnmounted(() => {
+  wfRo?.disconnect();
 });
 
 function pushWaterfallRow(counts: readonly number[]) {
-  if (!wfCtx || !wfImageData) return;
+  if (!wfCtx || !wfImageData || wfBufW === 0 || wfBufH === 0) return;
   const data = wfImageData.data;
   const nCh  = counts.length;
 
@@ -618,9 +639,9 @@ function pushWaterfallRow(counts: readonly number[]) {
   for (let i = 0; i < nCh; i++) if (counts[i] > rowMax) rowMax = counts[i];
   const logMax = rowMax > 0 ? Math.log1p(rowMax) : 1;
 
-  data.copyWithin(W * 4, 0, W * (WF_H - 1) * 4);
-  for (let x = 0; x < W; x++) {
-    const ch = Math.min(nCh - 1, Math.floor((x / W) * nCh));
+  data.copyWithin(wfBufW * 4, 0, wfBufW * (wfBufH - 1) * 4);
+  for (let x = 0; x < wfBufW; x++) {
+    const ch = Math.min(nCh - 1, Math.floor((x / wfBufW) * nCh));
     const t  = rowMax > 0 ? Math.log1p(counts[ch]) / logMax : 0;
     const [r, g, b] = countToRgb(t);
     const idx = x * 4;
@@ -628,17 +649,15 @@ function pushWaterfallRow(counts: readonly number[]) {
   }
   wfCtx.putImageData(wfImageData, 0, 0);
 
-  // Overlay anomaly markers on waterfall
   if (specAnomalies.value.length) {
     wfCtx.save();
-    wfCtx.font = "8px monospace";
     for (const a of specAnomalies.value) {
-      const x = Math.round(a.channelFrac * W) + 0.5;
+      const x = Math.round(a.channelFrac * wfBufW) + 0.5;
       wfCtx.strokeStyle = "rgba(0,220,180,0.5)";
       wfCtx.lineWidth = 1;
       wfCtx.setLineDash([3, 4]);
       wfCtx.beginPath();
-      wfCtx.moveTo(x, 0); wfCtx.lineTo(x, WF_H);
+      wfCtx.moveTo(x, 0); wfCtx.lineTo(x, wfBufH);
       wfCtx.stroke();
     }
     wfCtx.restore();

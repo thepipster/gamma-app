@@ -1,7 +1,9 @@
+import math
 import os
 import sys
 import numpy as np
 import time
+from collections import deque
 from typing import Any
 from models.SensorData import SensorData
 from models.Config import Config
@@ -20,6 +22,10 @@ CPS_PER_USVH = 35.0
 GAMMA_ANOMALY_MIN_DELTA = 20.0
 GAMMA_ANOMALY_SIGMA = 6.0
 PRESSURE_ANOMALY_DELTA = 0.5
+MAGNETIC_ANOMALY_UT = 10.0     # µT magnitude change to flag
+
+ANOMALY_PRE_WINDOW  = 30       # readings before the trigger to persist
+ANOMALY_POST_WINDOW = 15       # readings after the trigger to persist
 
 Database.connect()
 Config()
@@ -33,6 +39,13 @@ last_pressure_attempt = 0.0
 last_magnetometer_attempt = 0.0
 pressure_baseline: float | None = None
 gamma_baseline: float | None = None
+magnetic_baseline: float | None = None
+
+# Rolling buffer of recent sample dicts kept in memory.
+# Flushed to SQLite when an anomaly is detected so the backend
+# can see what was happening in the seconds before the event.
+pre_buffer: deque = deque(maxlen=ANOMALY_PRE_WINDOW + 1)
+post_anomaly_countdown: int = 0
 
 
 def try_connect_radiacode():
@@ -133,9 +146,21 @@ def try_connect_magnetometer():
         print(f"MLX90393 init error: {e}", file=sys.stderr, flush=True)
 
 
-def is_anomaly(gammas: list, kPa: float, has_pressure: bool) -> bool:
-    global gamma_baseline, pressure_baseline
+def is_anomaly(
+    gammas: list,
+    kPa: float,
+    has_pressure: bool,
+    mag_x: float = 0.0,
+    mag_y: float = 0.0,
+    mag_z: float = 0.0,
+    has_magnetic: bool = False,
+) -> bool:
+    global gamma_baseline, pressure_baseline, magnetic_baseline
     gamma_total = float(sum(count for _, count in gammas))
+    mag_magnitude = (
+        math.sqrt(mag_x ** 2 + mag_y ** 2 + mag_z ** 2)
+        if has_magnetic else 0.0
+    )
     anomaly = False
 
     if gamma_total > 0:
@@ -155,11 +180,19 @@ def is_anomaly(gammas: list, kPa: float, has_pressure: bool) -> bool:
         elif abs(kPa - pressure_baseline) > PRESSURE_ANOMALY_DELTA:
             anomaly = True
 
+    if has_magnetic:
+        if magnetic_baseline is None:
+            magnetic_baseline = mag_magnitude
+        elif abs(mag_magnitude - magnetic_baseline) > MAGNETIC_ANOMALY_UT:
+            anomaly = True
+
     if not anomaly:
         if gamma_total > 0 and gamma_baseline is not None:
             gamma_baseline = gamma_baseline * 0.98 + gamma_total * 0.02
         if has_pressure and pressure_baseline is not None:
             pressure_baseline = pressure_baseline * 0.99 + kPa * 0.01
+        if has_magnetic and magnetic_baseline is not None:
+            magnetic_baseline = magnetic_baseline * 0.99 + mag_magnitude * 0.01
 
     return anomaly
 
@@ -393,18 +426,6 @@ try:
                 )
                 magnetometer = None
 
-        anomaly = is_anomaly(gammas, kPa, microPressure is not None)
-
-        print(
-            f"ts={int(time.time()*1000)} "
-            f"pressure={kPa:.2f} kPa  "
-            f"gamma_bins={len(gammas)}  "
-            f"dose={dose_rate_usvh:.4f} μSv/h  "
-            f"cps={count_rate_cps:.1f}  "
-            f"mag=({mag_x:.1f},{mag_y:.1f},{mag_z:.1f}) μT",
-            flush=True,
-        )
-
         sample = SensorData()
         sample.timestamp = int(time.time() * 1000)
         sample.pressure = kPa
@@ -419,20 +440,71 @@ try:
         sample.a1 = gamma_a1
         sample.a2 = gamma_a2
         sample.n_channels = gamma_channels
+
+        # Keep the last ANOMALY_PRE_WINDOW readings in memory so we can
+        # persist them when an anomaly fires (giving the backend context
+        # about what was happening before the event).
+        pre_buffer.append(sample.to_dict())
+
+        anomaly = is_anomaly(
+            gammas, kPa, microPressure is not None,
+            mag_x, mag_y, mag_z, magnetometer is not None,
+        )
         sample.is_anomaly = anomaly
 
+        print(
+            f"ts={sample.timestamp} "
+            f"pressure={kPa:.2f} kPa  "
+            f"gamma_bins={len(gammas)}  "
+            f"dose={dose_rate_usvh:.4f} μSv/h  "
+            f"cps={count_rate_cps:.1f}  "
+            f"mag=({mag_x:.1f},{mag_y:.1f},{mag_z:.1f}) μT"
+            + ("  [ANOMALY]" if anomaly else ""),
+            flush=True,
+        )
+
         if anomaly:
+            # Flush the entire pre-buffer (including the triggering reading)
+            # to SQLite so these survive a disconnect and replay on reconnect.
+            saved = 0
+            for buffered in list(pre_buffer):
+                ctx = SensorData()
+                ctx.timestamp      = buffered.get("timestamp", sample.timestamp)
+                ctx.pressure       = buffered.get("pressure", 0.0)
+                ctx.humidity       = buffered.get("humidity", 0.0)
+                ctx.temp           = buffered.get("temp", 0.0)
+                ctx.mag_x          = buffered.get("mag_x", 0.0)
+                ctx.mag_y          = buffered.get("mag_y", 0.0)
+                ctx.mag_z          = buffered.get("mag_z", 0.0)
+                ctx.gamma          = buffered.get("gamma", [])
+                ctx.dose_rate_usvh = buffered.get("dose_rate_usvh")
+                ctx.count_rate_cps = buffered.get("count_rate_cps")
+                ctx.duration_s     = buffered.get("duration_s")
+                ctx.a0             = buffered.get("a0")
+                ctx.a1             = buffered.get("a1")
+                ctx.a2             = buffered.get("a2")
+                ctx.n_channels     = buffered.get("n_channels")
+                ctx.is_anomaly     = True
+                try:
+                    ctx.save()
+                    saved += 1
+                except Exception as e:
+                    print(f"Context save error: {e}", file=sys.stderr, flush=True)
+            pre_buffer.clear()
+            post_anomaly_countdown = ANOMALY_POST_WINDOW
+            print(
+                f"Anomaly: persisted {saved} context readings "
+                f"(pre-window + trigger, bins={len(gammas)}, kPa={kPa:.2f})",
+                flush=True,
+            )
+        elif post_anomaly_countdown > 0:
+            # Post-event window: keep saving so the backend sees the decay.
+            post_anomaly_countdown -= 1
+            sample.is_anomaly = True
             try:
                 sample.save()
-                print(
-                    f"Anomaly stored "
-                    f"(bins={len(gammas)}, kPa={kPa:.2f})",
-                    flush=True,
-                )
             except Exception as e:
-                print(
-                    f"DB save error: {e}", file=sys.stderr, flush=True
-                )
+                print(f"Post-window save error: {e}", file=sys.stderr, flush=True)
 
         if pi_agent:
             if pi_agent.connected:

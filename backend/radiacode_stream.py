@@ -37,8 +37,9 @@ os.makedirs(GAMMA_CAPTURES_DIR, exist_ok=True)
 
 
 class RadiacodeStream:
-    def __init__(self, server) -> None:
+    def __init__(self, server, anomaly_detector=None) -> None:
         self.server = server
+        self._anomaly_detector = anomaly_detector
         self._device = None
         self._mode: str = "unknown"
         self._serial: str = ""
@@ -293,6 +294,10 @@ class RadiacodeStream:
                 })
                 if dose_msg is not None:
                     await self.server.publish("gamma_dose", dose_msg)
+                    if self._anomaly_detector is not None:
+                        await self._anomaly_detector.on_gamma_dose(
+                            dose_msg
+                        )
                 await self.server.publish(
                     "gamma_spectrum", spectrum_msg
                 )

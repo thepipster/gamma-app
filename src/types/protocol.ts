@@ -139,6 +139,61 @@ export interface PiStatusMessage {
   sensors: PiSensors;
 }
 
+// ── Anomaly events ────────────────────────────────────────────────────────────
+
+export interface AnomalyEventSummary {
+  id: string;
+  ts: number;                       // Unix seconds
+  trigger_type: string;             // e.g. "gamma_local", "rf_local", "pressure_pi"
+  trigger_source: string;           // "local" or Pi hostname
+  trigger_value: number;
+  trigger_baseline: number;
+  trigger_sigma: number;
+  triggered_modalities: string[];   // all sensors anomalous at the same moment
+  sensor_count: number;             // how many sensor buffers have data
+}
+
+export interface AnomalyEventMessage extends AnomalyEventSummary {
+  type: "anomaly_event";
+}
+
+export interface AnomalyListMessage {
+  type: "anomaly_list";
+  events: AnomalyEventSummary[];
+}
+
+export interface AnomalyDetailSensorEntry {
+  ts: number;
+  // gamma_local
+  dose_rate_usvh?: number;
+  count_rate?: number;
+  // rf_local
+  peak_db?: number;
+  mean_db?: number;
+  center_freq_hz?: number;
+  sample_rate_hz?: number;
+  // pi sensors
+  count_rate_cps?: number;
+  pressure?: number;
+  mag_x?: number;
+  mag_y?: number;
+  mag_z?: number;
+}
+
+export interface AnomalyDetailMessage {
+  type: "anomaly_detail";
+  id: string;
+  ts: number;
+  trigger_type: string;
+  trigger_source: string;
+  trigger_value: number;
+  trigger_baseline: number;
+  trigger_sigma: number;
+  triggered_modalities: string[];
+  pi_sensor_id?: number | null;
+  sensors: Record<string, AnomalyDetailSensorEntry[]>;
+}
+
 export type ServerMessage =
   | RfFftFrame
   | GammaDoseMessage
@@ -149,7 +204,10 @@ export type ServerMessage =
   | GammaSavedMessage
   | PiSensorDataMessage
   | PiRfDataMessage
-  | PiStatusMessage;
+  | PiStatusMessage
+  | AnomalyEventMessage
+  | AnomalyListMessage
+  | AnomalyDetailMessage;
 
 // === Client → Server ===
 
@@ -206,6 +264,10 @@ export interface DeletePiConfigCommand { type: "delete_pi_config"; id: string }
 export interface DeployPiCommand      { type: "deploy_pi";      id: string }
 export interface TestPiConnectionCommand { type: "test_pi_connection"; id: string }
 
+export interface ListAnomalyEventsCommand  { type: "list_anomaly_events" }
+export interface DeleteAnomalyEventCommand { type: "delete_anomaly_event"; id: string }
+export interface GetAnomalyDetailCommand   { type: "get_anomaly_detail";   id: string }
+
 export type ClientCommand =
   | SetFrequencyCommand
   | SetSampleRateCommand
@@ -220,7 +282,10 @@ export type ClientCommand =
   | SavePiConfigCommand
   | DeletePiConfigCommand
   | DeployPiCommand
-  | TestPiConnectionCommand;
+  | TestPiConnectionCommand
+  | ListAnomalyEventsCommand
+  | DeleteAnomalyEventCommand
+  | GetAnomalyDetailCommand;
 
 // Pi config shape (mirrors pi_config.py)
 export interface PiConfig {

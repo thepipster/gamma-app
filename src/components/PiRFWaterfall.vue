@@ -11,7 +11,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch, onMounted } from "vue";
+import { ref, computed, watch, onMounted, onUnmounted } from "vue";
 import type { PiSensor } from "../composables/usePiSensors";
 
 const props = defineProps<{ sensor: PiSensor; name: string }>();
@@ -21,6 +21,25 @@ const canvas = ref<HTMLCanvasElement | null>(null);
 // Ring buffer of rows — each row is one sweep frame's bins (dB values)
 const HISTORY = 80;
 const rows: Float32Array[] = [];
+
+let ro: ResizeObserver | null = null;
+let wBuf = 0;
+let hBuf = 0;
+
+function resizeCanvas() {
+  const el = canvas.value;
+  if (!el) return;
+  const dpr = window.devicePixelRatio || 1;
+  const rect = el.getBoundingClientRect();
+  const w = Math.round(rect.width * dpr);
+  const h = Math.round(rect.height * dpr);
+  if (w < 4 || h < 4) return;
+  if (w === wBuf && h === hBuf) return;
+  wBuf = w;
+  hBuf = h;
+  el.width = w;
+  el.height = h;
+}
 
 const rf = computed(() => props.sensor.latestRF);
 
@@ -99,7 +118,16 @@ watch(rf, (frame) => {
   draw();
 });
 
-onMounted(draw);
+onMounted(() => {
+  resizeCanvas();
+  ro = new ResizeObserver(resizeCanvas);
+  if (canvas.value) ro.observe(canvas.value);
+  draw();
+});
+
+onUnmounted(() => {
+  ro?.disconnect();
+});
 </script>
 
 <style scoped>

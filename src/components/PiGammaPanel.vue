@@ -7,7 +7,9 @@
       <span class="ts">{{ lastTs }}</span>
     </div>
 
-    <canvas ref="canvas" class="spectrum-canvas" />
+    <div class="spec-wrap">
+      <canvas ref="canvas" />
+    </div>
 
     <div class="stats">
       <span>{{ binCount }} bins</span>
@@ -18,13 +20,17 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch, onMounted } from "vue";
+import { ref, computed, watch, onMounted, onUnmounted } from "vue";
+import { Chart, registerables } from "chart.js";
 import type { PiSensor } from "../composables/usePiSensors";
 import type { GammaBin } from "../types/protocol";
+
+Chart.register(...registerables);
 
 const props = defineProps<{ sensor: PiSensor; name: string }>();
 
 const canvas = ref<HTMLCanvasElement | null>(null);
+let specChart: Chart | null = null;
 
 const gamma = computed(() => props.sensor.latest?.gamma ?? []);
 const binCount = computed(() => gamma.value.length);
@@ -36,27 +42,59 @@ const lastTs = computed(() => {
   return ts ? new Date(ts).toLocaleTimeString() : "—";
 });
 
-function draw() {
-  const el = canvas.value;
-  if (!el) return;
-  const ctx = el.getContext("2d");
-  if (!ctx) return;
-  const { width, height } = el;
-  ctx.clearRect(0, 0, width, height);
-  const bins = gamma.value;
-  if (!bins.length) return;
-  const maxCount = Math.max(...bins.map(([, c]) => c));
-  if (!maxCount) return;
-  ctx.fillStyle = "#00ff88";
+const N_CHANNELS = 1024;
+
+function expandBins(bins: GammaBin[]): number[] {
+  const dense = new Array(N_CHANNELS).fill(0);
   for (const [bin, count] of bins) {
-    const x = Math.floor((bin / 1024) * width);
-    const h = Math.ceil((count / maxCount) * height);
-    ctx.fillRect(x, height - h, Math.max(1, Math.ceil(width / 512)), h);
+    if (bin >= 0 && bin < N_CHANNELS) dense[bin] = Math.log1p(count);
   }
+  return dense;
 }
 
-watch(gamma, draw, { deep: true });
-onMounted(draw);
+function initChart(el: HTMLCanvasElement) {
+  specChart = new Chart(el, {
+    type: "bar",
+    data: {
+      labels: Array.from({ length: N_CHANNELS }, (_, i) => i),
+      datasets: [{
+        data: new Array(N_CHANNELS).fill(0),
+        backgroundColor: "rgba(0,255,136,0.5)",
+        borderColor: "transparent",
+        borderWidth: 0,
+        barPercentage: 1.0,
+        categoryPercentage: 1.0,
+      }],
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      animation: false,
+      plugins: { legend: { display: false }, tooltip: { enabled: false } },
+      scales: {
+        x: { display: false },
+        y: { display: false, min: 0 },
+      },
+    },
+  });
+}
+
+function updateChart() {
+  if (!specChart) return;
+  specChart.data.datasets[0].data = expandBins(gamma.value as GammaBin[]);
+  specChart.update("none");
+}
+
+watch(gamma, updateChart, { deep: true });
+
+onMounted(() => {
+  if (canvas.value) initChart(canvas.value);
+});
+
+onUnmounted(() => {
+  specChart?.destroy();
+  specChart = null;
+});
 </script>
 
 <style scoped>
@@ -96,13 +134,10 @@ onMounted(draw);
 
 .ts { color: var(--text-dim); font-size: var(--font-size-xs); }
 
-.spectrum-canvas {
-  display: block;
-  width: 100%;
+.spec-wrap {
   height: 50px;
   background: #030303;
   border-radius: var(--radius-sm);
-  image-rendering: pixelated;
 }
 
 .stats {

@@ -31,6 +31,7 @@ from radiacode_stream import RadiacodeStream  # noqa: E402
 from pi_receiver import PiReceiver  # noqa: E402
 from pi_config import PiConfigStore  # noqa: E402
 from pi_deployer import PiDeployer  # noqa: E402
+from anomaly_detector import AnomalyDetector  # noqa: E402
 
 logging.basicConfig(
     level=logging.INFO,
@@ -48,9 +49,12 @@ def parse_args() -> argparse.Namespace:
 async def main() -> None:
     args = parse_args()
     server = WebSocketServer(port=args.port)
-    hackrf = HackRFStream(server=server)
-    radiacode = RadiacodeStream(server=server)
-    pi_receiver = PiReceiver(ws_server=server)
+    detector = AnomalyDetector(server=server)
+    hackrf = HackRFStream(server=server, anomaly_detector=detector)
+    radiacode = RadiacodeStream(server=server, anomaly_detector=detector)
+    pi_receiver = PiReceiver(
+        ws_server=server, anomaly_detector=detector
+    )
     pi_store = PiConfigStore()
     deployer = PiDeployer(publish=server.publish)
 
@@ -130,7 +134,8 @@ async def main() -> None:
         tg.create_task(hackrf.run())
         tg.create_task(radiacode.run())
         tg.create_task(pi_receiver.serve())
-        tg.create_task(_publish_configs())  # push saved configs to first connected clients
+        tg.create_task(_publish_configs())
+        tg.create_task(detector.send_initial_list())
 
 
 if __name__ == "__main__":

@@ -26,6 +26,9 @@ DEFAULT_STREAMS = {
     "pi_configs",
     "pi_rf_data",
     "deploy_log",
+    "anomaly_event",
+    "anomaly_list",
+    "anomaly_detail",
 }
 
 
@@ -44,9 +47,9 @@ class WebSocketServer:
         self._control_handlers[msg_type] = handler
 
     async def publish(self, stream: str, message: dict) -> None:
-        if stream in ("device_status", "pi_configs", "pi_status"):
+        if stream in ("device_status", "pi_configs", "pi_status", "anomaly_list"):
             # Cache latest value so new clients receive it on connect
-            if stream == "pi_configs":
+            if stream in ("pi_configs", "anomaly_list"):
                 cache_key = stream
             elif stream == "pi_status":
                 sid = message.get("sensor_id")

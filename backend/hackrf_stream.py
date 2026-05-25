@@ -59,8 +59,9 @@ SDR_DRIVERS = [
 
 
 class HackRFStream:
-    def __init__(self, server) -> None:
+    def __init__(self, server, anomaly_detector=None) -> None:
         self.server = server
+        self._anomaly_detector = anomaly_detector
         self._center_freq_hz: int = CENTER_FREQ_HZ
         self._sample_rate_hz: int = SDR_DRIVERS[0]["sample_rate"]
         self._device_name: str = ""
@@ -386,6 +387,8 @@ class HackRFStream:
             "sweep_mode": frame.get("sweep_mode", False),
         })
         await self.server.publish("rf_fft", frame)
+        if self._anomaly_detector is not None:
+            await self._anomaly_detector.on_rf_frame(frame)
 
     # ── run modes ─────────────────────────────────────────────────────────────
 

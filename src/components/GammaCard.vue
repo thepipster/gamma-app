@@ -1,6 +1,5 @@
 <template>
   <div class="gamma-card">
-    <!-- Header row -->
     <div class="gc-header">
       <span class="dot" :class="{ live: sensor.connected }" />
       <span class="name">{{ name }}</span>
@@ -8,7 +7,6 @@
       <span class="ts">{{ lastTs }}</span>
     </div>
 
-    <!-- Dose / count rate display -->
     <div class="rate-row">
       <span class="rate-label">{{ hasDose ? 'Dose Rate' : 'Count Rate' }}</span>
       <span class="rate-value" :class="rateClass">{{ rateDisplay }}</span>
@@ -16,13 +14,12 @@
       <span class="rate-total">{{ binCount }} bins · peak {{ peak }}</span>
     </div>
 
-    <!-- Spectrum chart: current (faint) + EMA baseline (amber) -->
-    <canvas ref="specRef" class="spec-canvas" />
+    <!-- Spectrum chart (Chart.js) -->
+    <div class="spec-wrap">
+      <canvas ref="specRef" />
+    </div>
 
-    <!-- Energy axis (only when calibration available) -->
-    <canvas v-if="hasCalibration" ref="axisRef" class="axis-canvas" />
-
-    <!-- Waterfall — newest row scrolls in at top -->
+    <!-- Waterfall — newest row at top -->
     <div class="wf-wrap" ref="wfWrapRef">
       <canvas ref="wfRef" class="wf-canvas" />
       <div class="wf-overlay">
@@ -35,56 +32,49 @@
 
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, onUnmounted } from "vue";
+import { Chart, registerables } from "chart.js";
 import type { PiSensor } from "../composables/usePiSensors";
 import type { GammaBin } from "../types/protocol";
 
-const props = defineProps<{ sensor: PiSensor; name: string }>();
+Chart.register(...registerables);
 
-const W      = 512;
-const SPEC_H = 100;
-const AXIS_H = 18;
-const WF_H   = 300;
+const props = defineProps<{ sensor: PiSensor; name: string }>();
 
 const SPEC_ALPHA = 0.05;
 
-const specRef = ref<HTMLCanvasElement | null>(null);
-const axisRef = ref<HTMLCanvasElement | null>(null);
-const wfRef   = ref<HTMLCanvasElement | null>(null);
+const specRef    = ref<HTMLCanvasElement | null>(null);
+const wfRef      = ref<HTMLCanvasElement | null>(null);
+const wfWrapRef  = ref<HTMLElement | null>(null);
 
+let specChart: Chart | null = null;
 let wfCtx: CanvasRenderingContext2D | null = null;
 let wfImageData: ImageData | null = null;
 let avgCounts: Float32Array | null = null;
+let wfBufW = 0;
+let wfBufH = 0;
 let rowCount = 0;
+let wfRo: ResizeObserver | null = null;
 
 // ── Derived data ──────────────────────────────────────────────────────────────
 
-const frame = computed(() => props.sensor.latest);
-const gamma = computed((): GammaBin[] => frame.value?.gamma ?? []);
+const frame     = computed(() => props.sensor.latest);
+const gamma     = computed((): GammaBin[] => frame.value?.gamma ?? []);
+const hasDose   = computed(() => (frame.value?.dose_rate_usvh ?? 0) > 0);
+const hasCalib  = computed(() => (frame.value?.a1 ?? 0) > 0);
 
-const hasDose = computed(() =>
-  (frame.value?.dose_rate_usvh ?? 0) > 0
-);
-const hasCalibration = computed(() =>
-  (frame.value?.a1 ?? 0) > 0
-);
-
-const doseRate = computed(() => frame.value?.dose_rate_usvh ?? 0);
+const doseRate  = computed(() => frame.value?.dose_rate_usvh ?? 0);
 const countRate = computed(() => {
   if (frame.value?.count_rate_cps !== undefined) return frame.value.count_rate_cps;
   const total = gamma.value.reduce((s, [, c]) => s + c, 0);
-  const durationS = frame.value?.duration_s ?? 1;
-  return total / Math.max(durationS, 0.001);
+  return total / Math.max(frame.value?.duration_s ?? 1, 0.001);
 });
 
 const rateDisplay = computed(() =>
   hasDose.value ? doseRate.value.toFixed(3) : countRate.value.toFixed(1)
 );
-const rateClass = computed(() =>
-  props.sensor.connected ? "normal" : "inactive"
-);
-
-const binCount = computed(() => gamma.value.length);
-const peak = computed(() =>
+const rateClass   = computed(() => props.sensor.connected ? "normal" : "inactive");
+const binCount    = computed(() => gamma.value.length);
+const peak        = computed(() =>
   gamma.value.length ? Math.max(...gamma.value.map(([, c]) => c)) : 0
 );
 const lastTs = computed(() => {
@@ -135,110 +125,139 @@ function updateEma(dense: Float32Array) {
   }
 }
 
-// ── Spectrum chart ─────────────────────────────────────────────────────────────
+// ── Chart.js spectrum ─────────────────────────────────────────────────────────
 
-function drawSpectrum(dense: Float32Array) {
-  const el = specRef.value;
+function buildXLabels(n: number): string[] {
+  if (!hasCalib.value || !frame.value) return Array.from({ length: n }, (_, i) => String(i));
+  const { a0 = 0, a1 = 1, a2 = 0 } = frame.value;
+  return Array.from({ length: n }, (_, i) => {
+    const keV = a0 + a1 * i + a2 * i * i;
+    return keV >= 0 ? String(Math.round(keV)) : "";
+  });
+}
+
+function initChart(el: HTMLCanvasElement) {
+  specChart = new Chart(el, {
+    data: {
+      labels: [],
+      datasets: [
+        {
+          type: "bar" as const,
+          label: "Spectrum",
+          data: [],
+          backgroundColor: "rgba(0,180,80,0.3)",
+          borderColor: "transparent",
+          borderWidth: 0,
+          barPercentage: 1.0,
+          categoryPercentage: 1.0,
+          order: 2,
+        },
+        {
+          type: "line" as const,
+          label: "Baseline",
+          data: [],
+          borderColor: "#ffaa00",
+          borderWidth: 1.5,
+          pointRadius: 0,
+          tension: 0,
+          fill: false,
+          order: 1,
+        },
+      ],
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      animation: false,
+      plugins: {
+        legend: { display: false },
+        tooltip: { enabled: false },
+      },
+      scales: {
+        x: {
+          grid: { color: "#1a1a1a" },
+          border: { color: "#2a2a2a" },
+          ticks: {
+            color: "#888",
+            font: { size: 10, family: "monospace" },
+            maxRotation: 0,
+            autoSkip: true,
+            maxTicksLimit: 8,
+          },
+        },
+        y: {
+          grid: { color: "#1a1a1a" },
+          border: { color: "#2a2a2a" },
+          ticks: {
+            color: "#888",
+            font: { size: 10, family: "monospace" },
+            maxTicksLimit: 4,
+            callback: (v) => Number(v).toFixed(1),
+          },
+          min: 0,
+          title: {
+            display: true,
+            text: "log(cts+1)",
+            color: "#555",
+            font: { size: 9, family: "monospace" },
+          },
+        },
+      },
+    },
+  });
+}
+
+function updateChart(dense: Float32Array) {
+  if (!specChart) return;
+  const n = dense.length;
+
+  const specData  = Array.from({ length: n }, (_, i) => Math.log1p(dense[i]));
+  const baseData  = avgCounts
+    ? Array.from({ length: n }, (_, i) => Math.log1p(avgCounts![i]))
+    : null;
+
+  if ((specChart.data.labels as string[]).length !== n) {
+    specChart.data.labels = buildXLabels(n);
+  }
+
+  specChart.data.datasets[0].data = specData;
+  if (baseData) specChart.data.datasets[1].data = baseData;
+
+  specChart.update("none");
+}
+
+// ── Waterfall (DPR-aware canvas) ──────────────────────────────────────────────
+
+function resizeWaterfall() {
+  const el = wfRef.value;
   if (!el) return;
-  const ctx = el.getContext("2d");
-  if (!ctx) return;
-  const { width, height } = el;
-  const nCh = dense.length;
-
-  ctx.fillStyle = "#080808";
-  ctx.fillRect(0, 0, width, height);
-
-  const refMax = avgCounts
-    ? Math.max(...avgCounts) * 6
-    : Math.max(...dense) * 1.5;
-  const logRef = Math.log1p(Math.max(refMax, 1));
-
-  // Current bins — faint green bars
-  const bw = width / nCh;
-  for (let i = 0; i < nCh; i++) {
-    if (!dense[i]) continue;
-    const t = Math.min(1, Math.log1p(dense[i]) / logRef);
-    const barH = Math.max(1, t * height);
-    ctx.fillStyle = `rgba(0,200,100,${0.25 + t * 0.15})`;
-    ctx.fillRect(i * bw, height - barH, Math.max(bw, 1), barH);
-  }
-
-  // EMA baseline — amber line
-  if (avgCounts && avgCounts.length === nCh) {
-    ctx.beginPath();
-    for (let x = 0; x < width; x++) {
-      const ch = Math.min(nCh - 1, Math.floor((x / width) * nCh));
-      const y = height - Math.min(1, Math.log1p(avgCounts[ch]) / logRef) * height;
-      if (x === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-    }
-    ctx.strokeStyle = "#ffaa00";
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
-  }
-
-  ctx.fillStyle = "#8a8a8a";
-  ctx.font = "9px monospace";
-  ctx.textBaseline = "top";
-  ctx.textAlign = "right";
-  ctx.fillText("cts (log)", width - 3, 3);
+  const dpr  = window.devicePixelRatio || 1;
+  const rect = el.getBoundingClientRect();
+  const w    = Math.round(rect.width  * dpr);
+  const h    = Math.round(rect.height * dpr);
+  if (w < 4 || h < 4) return;   // hidden (display:none) — preserve buffer
+  if (w === wfBufW && h === wfBufH) return;
+  wfBufW = w; wfBufH = h;
+  el.width  = w;
+  el.height = h;
+  wfCtx      = el.getContext("2d");
+  wfImageData = wfCtx!.createImageData(w, h);
+  for (let i = 3; i < wfImageData.data.length; i += 4) wfImageData.data[i] = 255;
 }
-
-// ── Energy axis ───────────────────────────────────────────────────────────────
-
-function drawAxis() {
-  const el = axisRef.value;
-  if (!el || !frame.value) return;
-  const { a0 = 0, a1 = 1, a2 = 0, n_channels = 1024 } = frame.value;
-  const ctx = el.getContext("2d");
-  if (!ctx) return;
-  const { width } = el;
-  ctx.fillStyle = "#0d0d0d";
-  ctx.fillRect(0, 0, width, AXIS_H);
-  if (!a1) return;
-
-  const maxKeV = a0 + a1 * (n_channels - 1) + a2 * (n_channels - 1) ** 2;
-  const raw = maxKeV / 6;
-  const mag = Math.pow(10, Math.floor(Math.log10(Math.max(raw, 1))));
-  const norm = raw / mag;
-  const stepKeV = (norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 5 ? 5 : 10) * mag;
-
-  ctx.font = "9px monospace";
-  ctx.textBaseline = "top";
-  ctx.strokeStyle = "#2a2a2a";
-  ctx.lineWidth = 1;
-
-  for (let kev = stepKeV; kev < maxKeV; kev += stepKeV) {
-    const frac = (kev - a0) / (a1 * (n_channels - 1));
-    if (frac < 0.02 || frac > 0.98) continue;
-    const x = frac * width;
-    ctx.beginPath();
-    ctx.moveTo(Math.round(x) + 0.5, 0);
-    ctx.lineTo(Math.round(x) + 0.5, 5);
-    ctx.stroke();
-    ctx.textAlign = "center";
-    ctx.fillStyle = "#9a9a9a";
-    ctx.fillText(`${Math.round(kev)}`, x, 6);
-  }
-  ctx.textAlign = "right";
-  ctx.fillStyle = "#8a8a8a";
-  ctx.fillText("keV", width - 2, 6);
-}
-
-// ── Waterfall ─────────────────────────────────────────────────────────────────
 
 function pushWaterfallRow(dense: Float32Array) {
-  if (!wfCtx || !wfImageData) return;
+  if (!wfCtx || !wfImageData || wfBufW === 0 || wfBufH === 0) return;
   const data = wfImageData.data;
-  const nCh = dense.length;
+  const nCh  = dense.length;
 
   let rowMax = 0;
   for (let i = 0; i < nCh; i++) if (dense[i] > rowMax) rowMax = dense[i];
   const logMax = rowMax > 0 ? Math.log1p(rowMax) : 1;
 
-  data.copyWithin(W * 4, 0, W * (WF_H - 1) * 4);
-  for (let x = 0; x < W; x++) {
-    const ch = Math.min(nCh - 1, Math.floor((x / W) * nCh));
-    const t = rowMax > 0 ? Math.log1p(dense[ch]) / logMax : 0;
+  data.copyWithin(wfBufW * 4, 0, wfBufW * (wfBufH - 1) * 4);
+  for (let x = 0; x < wfBufW; x++) {
+    const ch = Math.min(nCh - 1, Math.floor((x / wfBufW) * nCh));
+    const t  = rowMax > 0 ? Math.log1p(dense[ch]) / logMax : 0;
     const [r, g, b] = countToRgb(t);
     const idx = x * 4;
     data[idx] = r; data[idx + 1] = g; data[idx + 2] = b;
@@ -250,25 +269,24 @@ function pushWaterfallRow(dense: Float32Array) {
 // ── Lifecycle ─────────────────────────────────────────────────────────────────
 
 onMounted(() => {
-  const wf = wfRef.value;
-  if (!wf) return;
-  wfCtx = wf.getContext("2d");
-  wfImageData = wfCtx!.createImageData(W, WF_H);
-  for (let i = 3; i < wfImageData.data.length; i += 4) wfImageData.data[i] = 255;
+  if (specRef.value) initChart(specRef.value);
 
-  const sp = specRef.value;
-  if (sp) { sp.width = W; sp.height = SPEC_H; }
+  resizeWaterfall();
+  wfRo = new ResizeObserver(resizeWaterfall);
+  if (wfRef.value) wfRo.observe(wfRef.value);
+});
 
-  const ax = axisRef.value;
-  if (ax) { ax.width = W; ax.height = AXIS_H; }
+onUnmounted(() => {
+  wfRo?.disconnect();
+  specChart?.destroy();
+  specChart = null;
 });
 
 watch(gamma, (bins) => {
   if (!bins.length) return;
   const dense = expandBins(bins);
   updateEma(dense);
-  drawSpectrum(dense);
-  drawAxis();
+  updateChart(dense);
   pushWaterfallRow(dense);
 }, { deep: true });
 </script>
@@ -317,7 +335,7 @@ watch(gamma, (bins) => {
 
 .ts { color: var(--text-dim); font-size: var(--font-size-xs); }
 
-/* ── Rate row ────────────────────────────────────────────────────────────── */
+/* ── Rate row ─────────────────────────────────────────────────────────────── */
 
 .rate-row {
   display: flex;
@@ -336,19 +354,14 @@ watch(gamma, (bins) => {
 .rate-unit  { color: var(--text-secondary); font-size: var(--font-size-md); }
 .rate-total { color: var(--text-faint); font-size: var(--font-size-xs); margin-left: auto; }
 
-/* ── Canvases ─────────────────────────────────────────────────────────────── */
+/* ── Spectrum chart ───────────────────────────────────────────────────────── */
 
-.spec-canvas {
-  display: block;
-  width: 100%;
+.spec-wrap {
+  height: 110px;
   flex-shrink: 0;
+  background: #060606;
   border-bottom: 1px solid var(--border-subtle);
-}
-
-.axis-canvas {
-  display: block;
-  width: 100%;
-  flex-shrink: 0;
+  padding: 2px 0;
 }
 
 /* ── Waterfall ────────────────────────────────────────────────────────────── */
@@ -367,7 +380,6 @@ watch(gamma, (bins) => {
   width: 100%;
   height: 100%;
   display: block;
-  image-rendering: pixelated;
 }
 
 .wf-overlay {

@@ -20,9 +20,15 @@ DISCONNECT_GRACE_S = 60
 
 
 class PiReceiver:
-    def __init__(self, ws_server: WebSocketServer, port: int = PI_PORT) -> None:
+    def __init__(
+        self,
+        ws_server: WebSocketServer,
+        port: int = PI_PORT,
+        anomaly_detector=None,
+    ) -> None:
         self.ws_server = ws_server
         self.port = port
+        self._anomaly_detector = anomaly_detector
         self._registry: dict[str, dict] = {}  # mac -> {sensor_id, hostname}
         self._sensors: dict[int, dict] = {}    # sensor_id -> {radiacode, pressure}
         self._hostnames: dict[int, str] = {}
@@ -199,14 +205,19 @@ class PiReceiver:
             is_replay = msg.get("is_replay", False)
             data = msg.get("data", {})
 
-            await self.ws_server.publish("pi_sensor_data", {
+            pi_msg = {
                 "type": "pi_sensor_data",
                 "sensor_id": sensor_id,
                 "hostname": hostname,
                 "is_replay": is_replay,
-                "last_seen_ms": self._last_seen_ms.get(sensor_id, self._now_ms()),
+                "last_seen_ms": self._last_seen_ms.get(
+                    sensor_id, self._now_ms()
+                ),
                 "data": data,
-            })
+            }
+            await self.ws_server.publish("pi_sensor_data", pi_msg)
+            if self._anomaly_detector is not None and not is_replay:
+                await self._anomaly_detector.on_pi_data(pi_msg)
 
             if row_id is not None:
                 await ws.send(json.dumps({"type": "ack", "row_id": row_id}))
