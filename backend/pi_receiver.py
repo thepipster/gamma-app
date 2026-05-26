@@ -30,7 +30,7 @@ class PiReceiver:
         self.port = port
         self._anomaly_detector = anomaly_detector
         self._registry: dict[str, dict] = {}  # mac -> {sensor_id, hostname}
-        self._sensors: dict[int, dict] = {}    # sensor_id -> {radiacode, pressure}
+        self._sensors: dict[int, dict] = {}  # sensor_id -> sensor flags
         self._hostnames: dict[int, str] = {}
         self._active: dict[int, int] = {}
         self._disconnect_tasks: dict[int, asyncio.Task] = {}
@@ -90,12 +90,15 @@ class PiReceiver:
                     self._disconnect_tasks[sensor_id] = asyncio.create_task(
                         self._mark_disconnected_after_grace(
                             sensor_id,
-                            hostname or self._hostnames.get(sensor_id, "unknown"),
+                            hostname or self._hostnames.get(
+                                sensor_id, "unknown"
+                            ),
                             conn_id,
                         )
                     )
                 logger.info(
-                    "Pi connection closed: %s (sensor_id=%d)", hostname, sensor_id
+                    "Pi connection closed: %s (sensor_id=%d)",
+                    hostname, sensor_id,
                 )
 
     async def _handshake(
@@ -111,9 +114,10 @@ class PiReceiver:
         mac: str = msg.get("mac", "")
         sensors: dict = {
             "radiacode": bool(msg.get("radiacode", False)),
-            "pressure": bool(msg.get("pressure", False)),
-            "hackrf": bool(msg.get("hackrf", False)),
-            "magnetic": bool(msg.get("magnetic", False)),
+            "pressure":  bool(msg.get("pressure", False)),
+            "hackrf":    bool(msg.get("hackrf", False)),
+            "magnetic":  bool(msg.get("magnetic", False)),
+            "bme680":    bool(msg.get("bme680", False)),
         }
 
         if mac not in self._registry:
@@ -131,7 +135,9 @@ class PiReceiver:
             )
 
         sensor_id = self._registry[mac]["sensor_id"]
-        await ws.send(json.dumps({"type": "hello_ack", "sensor_id": sensor_id}))
+        await ws.send(json.dumps({
+            "type": "hello_ack", "sensor_id": sensor_id,
+        }))
         return sensor_id, hostname, sensors
 
     async def _dispatch(
@@ -146,9 +152,10 @@ class PiReceiver:
         if msg_type == "pi_sensors":
             sensors = {
                 "radiacode": bool(msg.get("radiacode", False)),
-                "pressure": bool(msg.get("pressure", False)),
-                "hackrf": bool(msg.get("hackrf", False)),
-                "magnetic": bool(msg.get("magnetic", False)),
+                "pressure":  bool(msg.get("pressure", False)),
+                "hackrf":    bool(msg.get("hackrf", False)),
+                "magnetic":  bool(msg.get("magnetic", False)),
+                "bme680":    bool(msg.get("bme680", False)),
             }
             self._sensors[sensor_id] = sensors
             logger.info("Pi %s updated sensors: %s", hostname, sensors)
@@ -180,16 +187,19 @@ class PiReceiver:
                 "type": "pi_rf_data",
                 "sensor_id": sensor_id,
                 "hostname": hostname,
-                "last_seen_ms": self._last_seen_ms.get(sensor_id, self._now_ms()),
+                "last_seen_ms": self._last_seen_ms.get(
+                    sensor_id, self._now_ms()
+                ),
                 "data": data,
             })
 
         elif msg_type == "pi_ping":
             sensors = {
                 "radiacode": bool(msg.get("radiacode", False)),
-                "pressure": bool(msg.get("pressure", False)),
-                "hackrf": bool(msg.get("hackrf", False)),
-                "magnetic": bool(msg.get("magnetic", False)),
+                "pressure":  bool(msg.get("pressure", False)),
+                "hackrf":    bool(msg.get("hackrf", False)),
+                "magnetic":  bool(msg.get("magnetic", False)),
+                "bme680":    bool(msg.get("bme680", False)),
             }
             self._sensors[sensor_id] = sensors
             await self._publish_status(
@@ -216,8 +226,13 @@ class PiReceiver:
                 "data": data,
             }
             await self.ws_server.publish("pi_sensor_data", pi_msg)
-            if self._anomaly_detector is not None and not is_replay:
-                await self._anomaly_detector.on_pi_data(pi_msg)
+            if self._anomaly_detector is not None:
+                if not is_replay:
+                    await self._anomaly_detector.on_pi_data(pi_msg)
+                elif data.get("is_anomaly"):
+                    await self._anomaly_detector.record_pi_replay_anomaly(
+                        pi_msg
+                    )
 
             if row_id is not None:
                 await ws.send(json.dumps({"type": "ack", "row_id": row_id}))

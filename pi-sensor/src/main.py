@@ -26,6 +26,7 @@ MAGNETIC_ANOMALY_UT = 10.0     # µT magnitude change to flag
 
 ANOMALY_PRE_WINDOW  = 30       # readings before the trigger to persist
 ANOMALY_POST_WINDOW = 15       # readings after the trigger to persist
+GAS_ANOMALY_RATIO   = 0.3      # drop to <30% of baseline is anomalous
 
 Database.connect()
 Config()
@@ -34,12 +35,15 @@ SensorData()
 rc = None
 microPressure = None
 magnetometer = None
+bme680_sensor = None
 last_rc_attempt = 0.0
 last_pressure_attempt = 0.0
 last_magnetometer_attempt = 0.0
+last_bme680_attempt = 0.0
 pressure_baseline: float | None = None
 gamma_baseline: float | None = None
 magnetic_baseline: float | None = None
+gas_baseline: float | None = None
 
 # Rolling buffer of recent sample dicts kept in memory.
 # Flushed to SQLite when an anomaly is detected so the backend
@@ -83,6 +87,77 @@ def try_connect_pressure():
             )
     except Exception as e:
         print(f"Pressure sensor init error: {e}", file=sys.stderr, flush=True)
+
+
+def try_connect_bme680():
+    global bme680_sensor, last_bme680_attempt
+    now = time.time()
+    if now - last_bme680_attempt < HARDWARE_RETRY_S:
+        return
+    last_bme680_attempt = now
+    try:
+        import threading
+        import board  # type: ignore
+        import bme680  # type: ignore
+
+        BME680_ADDRS = [bme680.I2C_ADDR_PRIMARY, bme680.I2C_ADDR_SECONDARY]
+
+        found_addr: list = [None]
+        error: list = [None]
+
+        def _scan():
+            try:
+                i2c = board.I2C()
+                while not i2c.try_lock():
+                    pass
+                addrs = i2c.scan()
+                i2c.unlock()
+                print(
+                    f"I2C scan (BME680): {[hex(a) for a in addrs]}",
+                    flush=True,
+                )
+                candidates = [a for a in BME680_ADDRS if a in addrs]
+                if not candidates:
+                    error[0] = Exception(
+                        f"BME680 not found on I2C bus "
+                        f"(scanned: {[hex(a) for a in addrs]})"
+                    )
+                    return
+                found_addr[0] = candidates[0]
+            except Exception as e:
+                error[0] = e
+
+        t = threading.Thread(target=_scan, daemon=True)
+        t.start()
+        t.join(timeout=5.0)
+        if t.is_alive():
+            print(
+                "BME680 I2C scan timed out (bus hung?) — skipping",
+                file=sys.stderr, flush=True,
+            )
+            return
+        if error[0]:
+            raise error[0]
+        if found_addr[0] is None:
+            return
+
+        sensor = bme680.BME680(found_addr[0])
+        sensor.set_humidity_oversample(bme680.OS_2X)
+        sensor.set_pressure_oversample(bme680.OS_4X)
+        sensor.set_temperature_oversample(bme680.OS_8X)
+        sensor.set_filter(bme680.FILTER_SIZE_3)
+        sensor.set_gas_status(bme680.ENABLE_GAS_MEAS)
+        sensor.set_gas_heater_temperature(320)
+        sensor.set_gas_heater_duration(150)
+        sensor.select_gas_heater_profile(0)
+        bme680_sensor = sensor
+        print(
+            f"BME680 connected at I2C 0x{found_addr[0]:02x}", flush=True
+        )
+    except ImportError as e:
+        print(f"bme680 library not available ({e})", file=sys.stderr, flush=True)
+    except Exception as e:
+        print(f"BME680 init error: {e}", file=sys.stderr, flush=True)
 
 
 def try_connect_magnetometer():
@@ -154,8 +229,9 @@ def is_anomaly(
     mag_y: float = 0.0,
     mag_z: float = 0.0,
     has_magnetic: bool = False,
+    gas_ohms: float | None = None,
 ) -> bool:
-    global gamma_baseline, pressure_baseline, magnetic_baseline
+    global gamma_baseline, pressure_baseline, magnetic_baseline, gas_baseline
     gamma_total = float(sum(count for _, count in gammas))
     mag_magnitude = (
         math.sqrt(mag_x ** 2 + mag_y ** 2 + mag_z ** 2)
@@ -186,6 +262,13 @@ def is_anomaly(
         elif abs(mag_magnitude - magnetic_baseline) > MAGNETIC_ANOMALY_UT:
             anomaly = True
 
+    if gas_ohms is not None and gas_ohms > 0:
+        if gas_baseline is None:
+            gas_baseline = gas_ohms
+        elif gas_ohms < gas_baseline * GAS_ANOMALY_RATIO:
+            # Sharp VOC spike causes resistance to drop significantly
+            anomaly = True
+
     if not anomaly:
         if gamma_total > 0 and gamma_baseline is not None:
             gamma_baseline = gamma_baseline * 0.98 + gamma_total * 0.02
@@ -193,6 +276,8 @@ def is_anomaly(
             pressure_baseline = pressure_baseline * 0.99 + kPa * 0.01
         if has_magnetic and magnetic_baseline is not None:
             magnetic_baseline = magnetic_baseline * 0.99 + mag_magnitude * 0.01
+        if gas_ohms is not None and gas_ohms > 0 and gas_baseline is not None:
+            gas_baseline = gas_baseline * 0.995 + gas_ohms * 0.005
 
     return anomaly
 
@@ -244,6 +329,7 @@ if pi_agent and PiHackRF.is_available():
                 pressure=microPressure is not None,
                 hackrf=_hackrf_active,
                 magnetic=magnetometer is not None,
+                bme680=bme680_sensor is not None,
             )
 
     def _on_hackrf_status(active: bool) -> None:
@@ -322,6 +408,7 @@ try:
         rc_was = rc is not None
         pressure_was = microPressure is not None
         magnetometer_was = magnetometer is not None
+        bme680_was = bme680_sensor is not None
 
         if rc is None:
             try_connect_radiacode()
@@ -329,22 +416,21 @@ try:
             try_connect_pressure()
         if magnetometer is None:
             try_connect_magnetometer()
-
-        # print("Connected to sensors: ")
-        # print(f"  RadiaCode: {'Yes' if rc else 'No'}")
-        # print(f"  Pressure: {'Yes' if microPressure else 'No'}")
-        # print(f"  Magnetometer: {'Yes' if magnetometer else 'No'}")
+        if bme680_sensor is None:
+            try_connect_bme680()
 
         if pi_agent and (
             rc_was != (rc is not None) or
             pressure_was != (microPressure is not None) or
-            magnetometer_was != (magnetometer is not None)
+            magnetometer_was != (magnetometer is not None) or
+            bme680_was != (bme680_sensor is not None)
         ):
             pi_agent.update_sensors(
                 radiacode=rc is not None,
                 pressure=microPressure is not None,
                 hackrf=_hackrf_active,
                 magnetic=magnetometer is not None,
+                bme680=bme680_sensor is not None,
             )
 
         # Read gamma + dose
@@ -408,6 +494,23 @@ try:
                 )
                 microPressure = None
 
+        # Read BME680 (temp, humidity, pressure, gas resistance)
+        bme_temp = 0.0
+        bme_humidity = 0.0
+        bme_pressure_kpa = 0.0
+        bme_gas_ohms: float | None = None
+        if bme680_sensor is not None:
+            try:
+                if bme680_sensor.get_sensor_data():
+                    bme_temp = bme680_sensor.data.temperature
+                    bme_humidity = bme680_sensor.data.humidity
+                    bme_pressure_kpa = bme680_sensor.data.pressure / 10.0  # hPa → kPa
+                    if bme680_sensor.data.heat_stable:
+                        bme_gas_ohms = float(bme680_sensor.data.gas_resistance)
+            except Exception as e:
+                print(f"BME680 read error: {e} — will retry", file=sys.stderr, flush=True)
+                bme680_sensor = None
+
         # Read magnetic field (MLX90393 reports microteslas)
         mag_x = 0.0
         mag_y = 0.0
@@ -426,9 +529,14 @@ try:
                 )
                 magnetometer = None
 
+        # BME680 overrides the discrete pressure sensor if both are present
+        effective_kpa = bme_pressure_kpa if bme680_sensor is not None else kPa
+
         sample = SensorData()
         sample.timestamp = int(time.time() * 1000)
-        sample.pressure = kPa
+        sample.pressure = effective_kpa
+        sample.humidity = bme_humidity
+        sample.temp = bme_temp
         sample.mag_x = mag_x
         sample.mag_y = mag_y
         sample.mag_z = mag_z
@@ -440,6 +548,7 @@ try:
         sample.a1 = gamma_a1
         sample.a2 = gamma_a2
         sample.n_channels = gamma_channels
+        sample.gas_resistance = bme_gas_ohms
 
         # Keep the last ANOMALY_PRE_WINDOW readings in memory so we can
         # persist them when an anomaly fires (giving the backend context
@@ -447,14 +556,19 @@ try:
         pre_buffer.append(sample.to_dict())
 
         anomaly = is_anomaly(
-            gammas, kPa, microPressure is not None,
+            gammas, effective_kpa,
+            microPressure is not None or bme680_sensor is not None,
             mag_x, mag_y, mag_z, magnetometer is not None,
+            gas_ohms=bme_gas_ohms,
         )
         sample.is_anomaly = anomaly
 
+        gas_str = f"  gas={bme_gas_ohms:.0f}Ω" if bme_gas_ohms is not None else ""
+        bme_str = f"  T={bme_temp:.1f}°C  H={bme_humidity:.1f}%" if bme680_sensor is not None else ""
         print(
             f"ts={sample.timestamp} "
-            f"pressure={kPa:.2f} kPa  "
+            f"pressure={effective_kpa:.2f} kPa"
+            f"{bme_str}{gas_str}  "
             f"gamma_bins={len(gammas)}  "
             f"dose={dose_rate_usvh:.4f} μSv/h  "
             f"cps={count_rate_cps:.1f}  "
@@ -484,6 +598,7 @@ try:
                 ctx.a1             = buffered.get("a1")
                 ctx.a2             = buffered.get("a2")
                 ctx.n_channels     = buffered.get("n_channels")
+                ctx.gas_resistance = buffered.get("gas_resistance")
                 ctx.is_anomaly     = True
                 try:
                     ctx.save()

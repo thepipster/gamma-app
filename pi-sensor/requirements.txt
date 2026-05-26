@@ -7,3 +7,4 @@ adafruit-circuitpython-mlx90393
 rpi-lgpio
 radiacode
 websockets>=12.0
+bme680

@@ -9,6 +9,7 @@ the frontend can show live progress.
 import asyncio
 import logging
 import os
+import shlex
 import stat
 from pathlib import Path
 from typing import Callable
@@ -133,6 +134,8 @@ class PiDeployer:
     def _upload_files(self, sftp, config: dict, log: Callable) -> None:
         pi_user = config["user"]
         remote_base = f"/home/{pi_user}/gamma-pi-sensor"
+        app_host = config.get("app_host", "")
+        app_port = config.get("app_port", 8766)
 
         log("Uploading source files …")
 
@@ -150,6 +153,24 @@ class PiDeployer:
             if local.exists():
                 self._sftp_put(sftp, local, f"{remote_base}/{fname}")
                 log(f"  ↑ {fname}")
+
+        # Write udev rules to /tmp (world-writable, no sudo); remote_setup
+        # will sudo cp them into /etc/udev/rules.d/.  Avoids piping content
+        # through sudo tee, which conflicts with the password-on-stdin trick.
+        for fname, content in self._UDEV_RULES.items():
+            with sftp.open(f"/tmp/.gapp_{fname}", "wb") as fh:
+                fh.write(content.encode())
+            log(f"  ↑ udev/{fname}")
+
+        # Write the systemd env override so remote_setup can sudo cp it.
+        svc_conf = (
+            f"[Service]\n"
+            f"Environment=GAMMA_APP_HOST={app_host}\n"
+            f"Environment=GAMMA_APP_PORT={app_port}\n"
+        )
+        with sftp.open(f"{remote_base}/gamma-app-host.conf", "wb") as fh:
+            fh.write(svc_conf.encode())
+        log("  ↑ gamma-app-host.conf")
 
         log("File upload complete.")
 
@@ -200,84 +221,115 @@ class PiDeployer:
     def _remote_setup(self, ssh, config: dict, log: Callable) -> None:
         pi_user = config["user"]
         app_host = config.get("app_host", "")
-        app_port = config.get("app_port", 8766)
-        service_path = f"/home/{pi_user}/gamma-pi-sensor/gamma-pi-sensor.service"
+        service_path = (
+            f"/home/{pi_user}/gamma-pi-sensor/gamma-pi-sensor.service"
+        )
+        conf_src = f"/home/{pi_user}/gamma-pi-sensor/gamma-app-host.conf"
+        conf_dst = (
+            "/etc/systemd/system/gamma-pi-sensor.service.d"
+            "/gamma-app-host.conf"
+        )
 
-        steps = [
-            # System packages
-            (
-                "Installing system packages …",
-                "sudo apt-get update -y -q"
-                " && sudo apt-get install -y -q"
-                " hackrf libhackrf-dev swig python3-dev liblgpio-dev"
-                " 2>/dev/null || true",
-            ),
-            # Ensure user is in required groups
-            (
-                "Adding user to device groups …",
-                f"sudo usermod -a -G plugdev,i2c,dialout,gpio {pi_user} 2>/dev/null || true",
-            ),
-            # Enable I2C
-            (
-                "Enabling I2C …",
-                "sudo raspi-config nonint do_i2c 0 2>/dev/null || true",
-            ),
-            # Install udev rules
-            (
-                "Installing udev rules …",
-                " && ".join(
-                    f"printf '{content}' | sudo tee /etc/udev/rules.d/{name} > /dev/null"
-                    for name, content in self._UDEV_RULES.items()
-                ) + " && sudo udevadm control --reload-rules && sudo udevadm trigger",
-            ),
-            # Create venv if missing
-            (
-                "Setting up Python venv …",
-                "cd ~/gamma-pi-sensor && ([ -d venv ] || python3 -m venv venv)",
-            ),
-            # Install deps
-            (
-                "Installing Python dependencies …",
-                "cd ~/gamma-pi-sensor && source venv/bin/activate"
-                " && pip install -q --upgrade -r requirements.txt",
-            ),
-            # Install systemd service
-            (
-                "Installing systemd service …",
-                f"sudo cp {service_path} /etc/systemd/system/gamma-pi-sensor.service"
-                f" && sudo systemctl enable gamma-pi-sensor.service 2>/dev/null || true",
-            ),
-            # Write GAMMA_APP_HOST drop-in
-            (
-                f"Configuring GAMMA_APP_HOST={app_host} …",
-                f"sudo mkdir -p /etc/systemd/system/gamma-pi-sensor.service.d"
-                f" && printf '[Service]\\nEnvironment=GAMMA_APP_HOST={app_host}\\n"
-                f"Environment=GAMMA_APP_PORT={app_port}\\n'"
-                f" | sudo tee /etc/systemd/system/gamma-pi-sensor.service.d/gamma-app-host.conf > /dev/null",
-            ),
-            # Reload + restart
-            (
-                "Restarting service …",
-                "sudo systemctl daemon-reload && sudo systemctl restart gamma-pi-sensor.service",
-            ),
-            # Final status
-            (
-                "Checking service status …",
-                "sudo systemctl status gamma-pi-sensor.service --no-pager --lines=5",
-            ),
-        ]
+        # SSH auth and sudo password are independent: key-based SSH can still
+        # need a password for sudo.  Use whatever password is in the config
+        # for sudo regardless of the SSH auth method.  Falls back to plain
+        # sudo (requires NOPASSWD in sudoers) if no password is supplied.
+        password = config.get("password", "")
+        log(f"Auth: {config.get('auth')!r}, sudo password: {'set' if password else 'not set'}")
+        if password:
+            pw_q = shlex.quote(password)
+            sudo_init = (
+                f"_GAPP_PW={pw_q}\n"
+                "_gapp_sudo() { "
+                "printf '%s\\n' \"$_GAPP_PW\" | sudo -S \"$@\" 2>/dev/null; "
+                "}\n"
+                "SUDO='_gapp_sudo'\n"
+            )
+        else:
+            sudo_init = "SUDO='sudo'\n"
 
-        for label, cmd in steps:
-            log(label)
-            _, stdout, stderr = ssh.exec_command(cmd, get_pty=False)
-            exit_status = stdout.channel.recv_exit_status()
-            for line in stdout:
-                log(f"  {line.rstrip()}")
-            err = stderr.read().decode().strip()
-            if err and exit_status != 0:
-                # Non-zero exit + stderr = real error
-                raise RuntimeError(f"Command failed (exit {exit_status}): {err}")
-            elif err:
-                # Non-zero exit ignored (e.g. systemctl enable when already enabled)
-                for line in err.splitlines():
-                    log(f"  {line}", "warn")
+        # udev rules were written to /tmp/.gapp_* by _upload_files via SFTP.
+        # sudo cp avoids piping content through the function (which would
+        # consume stdin that sudo -S needs for the password).
+        udev_lines = []
+        for name in self._UDEV_RULES:
+            udev_lines.append(
+                f"$SUDO cp /tmp/.gapp_{name} /etc/udev/rules.d/{name}\n"
+                f"$SUDO chmod 644 /etc/udev/rules.d/{name}"
+            )
+        udev_block = "\n".join(udev_lines)
+
+        script = (
+            "#!/bin/bash\n"
+            "set -e\n\n"
+            f"{sudo_init}\n"
+            "echo \"sudo wrapper: $SUDO\"\n"
+
+            "echo '::STEP::Installing system packages'\n"
+            "$SUDO apt-get update -y -q >/dev/null 2>&1 || true\n"
+            "$SUDO apt-get install -y -q hackrf libhackrf-dev swig"
+            " python3-dev liblgpio-dev"
+            " libglib2.0-dev libbluetooth-dev"
+            " >/dev/null 2>&1 || true\n\n"
+
+            "echo '::STEP::Adding user to device groups'\n"
+            f"$SUDO usermod -a -G plugdev,i2c,dialout,gpio {pi_user}"
+            " 2>/dev/null || true\n\n"
+
+            "echo '::STEP::Enabling I2C'\n"
+            "$SUDO raspi-config nonint do_i2c 0 2>/dev/null || true\n\n"
+
+            "echo '::STEP::Installing udev rules'\n"
+            f"{udev_block}\n"
+            "$SUDO udevadm control --reload-rules 2>/dev/null || true\n"
+            "$SUDO udevadm trigger 2>/dev/null || true\n\n"
+
+            "echo '::STEP::Setting up Python venv'\n"
+            "cd ~/gamma-pi-sensor\n"
+            "[ -d venv ] || python3 -m venv venv\n\n"
+
+            "echo '::STEP::Installing Python dependencies'\n"
+            "source venv/bin/activate\n"
+            "pip install -q --upgrade -r requirements.txt\n\n"
+
+            "echo '::STEP::Installing systemd service'\n"
+            f"$SUDO cp {service_path}"
+            " /etc/systemd/system/gamma-pi-sensor.service || true\n"
+            "$SUDO systemctl enable gamma-pi-sensor.service"
+            " 2>/dev/null || true\n\n"
+
+            f"echo '::STEP::Configuring GAMMA_APP_HOST={app_host}'\n"
+            "$SUDO mkdir -p"
+            " /etc/systemd/system/gamma-pi-sensor.service.d\n"
+            f"$SUDO cp {conf_src} {conf_dst}\n\n"
+
+            "echo '::STEP::Restarting service'\n"
+            "$SUDO systemctl daemon-reload\n"
+            "$SUDO systemctl restart gamma-pi-sensor.service"
+            " 2>/dev/null || true\n\n"
+
+            "echo '::STEP::Checking service status'\n"
+            "$SUDO systemctl status gamma-pi-sensor.service"
+            " --no-pager --lines=5 || true\n"
+        )
+
+        stdin, stdout, stderr = ssh.exec_command("bash -s", get_pty=False)
+        stdin.channel.sendall(script.encode())
+        stdin.channel.shutdown_write()
+
+        for raw in stdout:
+            line = raw.rstrip()
+            if line.startswith("::STEP::"):
+                log(line[8:])
+            elif line:
+                log(f"  {line}")
+
+        exit_status = stdout.channel.recv_exit_status()
+        err_text = stderr.read().decode().strip()
+        if exit_status != 0 and err_text:
+            raise RuntimeError(
+                f"Command failed (exit {exit_status}): {err_text}"
+            )
+        elif err_text:
+            for line in err_text.splitlines():
+                log(f"  {line}", "warn")

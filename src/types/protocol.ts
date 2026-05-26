@@ -80,8 +80,9 @@ export interface PiSensorFrame {
   srcId: number;
   timestamp: number;         // Unix ms
   pressure: number;          // kPa
-  humidity?: number;
-  temp?: number;
+  humidity?: number;         // % RH (BME680)
+  temp?: number;             // °C (BME680)
+  gas_resistance?: number;   // Ω (BME680 VOC indicator)
   mag_x?: number;
   mag_y?: number;
   mag_z?: number;
@@ -110,6 +111,7 @@ export interface PiSensors {
   pressure: boolean;
   hackrf: boolean;
   magnetic?: boolean;
+  bme680?: boolean;
 }
 
 export interface PiRfFrame {
@@ -139,6 +141,22 @@ export interface PiStatusMessage {
   sensors: PiSensors;
 }
 
+// ── Gamma spectrum sub-object (shared by local gamma and Pi frames) ───────────
+
+export interface GammaSpectrum {
+  counts: number[];
+  n_channels: number;
+  a0: number;
+  a1: number;
+  a2: number;
+  duration_s: number;
+}
+
+/** Standalone spectrum snapshot stored in gamma_local_spectrum sensor key. */
+export interface GammaSpectrumSnapshot extends GammaSpectrum {
+  ts: number;
+}
+
 // ── Anomaly events ────────────────────────────────────────────────────────────
 
 export interface AnomalyEventSummary {
@@ -164,17 +182,21 @@ export interface AnomalyListMessage {
 
 export interface AnomalyDetailSensorEntry {
   ts: number;
-  // gamma_local
+  // gamma_local / pi gamma
   dose_rate_usvh?: number;
-  count_rate?: number;
-  // rf_local
+  count_rate_cps?: number;
+  spectrum?: GammaSpectrum;
+  // rf_local / rf_local_bins
   peak_db?: number;
   mean_db?: number;
   center_freq_hz?: number;
   sample_rate_hz?: number;
-  // pi sensors
-  count_rate_cps?: number;
+  bins?: number[];
+  // pi-specific
   pressure?: number;
+  humidity?: number;
+  temp?: number;
+  gas_resistance?: number;
   mag_x?: number;
   mag_y?: number;
   mag_z?: number;
@@ -191,7 +213,13 @@ export interface AnomalyDetailMessage {
   trigger_sigma: number;
   triggered_modalities: string[];
   pi_sensor_id?: number | null;
-  sensors: Record<string, AnomalyDetailSensorEntry[]>;
+  sensors: {
+    gamma_local?: AnomalyDetailSensorEntry[];
+    gamma_local_spectrum?: GammaSpectrumSnapshot[];
+    rf_local?: AnomalyDetailSensorEntry[];
+    rf_local_bins?: AnomalyDetailSensorEntry[];
+    [key: string]: AnomalyDetailSensorEntry[] | GammaSpectrumSnapshot[] | undefined;
+  };
 }
 
 export type ServerMessage =

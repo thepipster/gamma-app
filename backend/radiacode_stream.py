@@ -301,6 +301,10 @@ class RadiacodeStream:
                 await self.server.publish(
                     "gamma_spectrum", spectrum_msg
                 )
+                if self._anomaly_detector is not None:
+                    await self._anomaly_detector.on_gamma_spectrum(
+                        spectrum_msg
+                    )
             except asyncio.CancelledError:
                 logger.info("Radiacode hardware stream stopped")
                 raise

@@ -15,6 +15,13 @@
     </div>
 
     <!-- Spectrum chart (Chart.js) -->
+    <div class="spec-header">
+      <span class="spec-label">Spectrum {{ hasCalib ? '(keV)' : '(channel)' }}</span>
+      <div class="scale-btns">
+        <button class="scale-btn" :class="{ active: logScale }" @click="logScale = true">Log</button>
+        <button class="scale-btn" :class="{ active: !logScale }" @click="logScale = false">Lin</button>
+      </div>
+    </div>
     <div class="spec-wrap">
       <canvas ref="specRef" />
     </div>
@@ -31,7 +38,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, onUnmounted } from "vue";
+import { ref, computed, watch, onMounted, onUnmounted, shallowRef } from "vue";
 import { Chart, registerables } from "chart.js";
 import type { PiSensor } from "../composables/usePiSensors";
 import type { GammaBin } from "../types/protocol";
@@ -45,8 +52,10 @@ const SPEC_ALPHA = 0.05;
 const specRef    = ref<HTMLCanvasElement | null>(null);
 const wfRef      = ref<HTMLCanvasElement | null>(null);
 const wfWrapRef  = ref<HTMLElement | null>(null);
+const logScale   = ref(true);
 
 let specChart: Chart | null = null;
+const lastDense  = shallowRef<Float32Array | null>(null);
 let wfCtx: CanvasRenderingContext2D | null = null;
 let wfImageData: ImageData | null = null;
 let avgCounts: Float32Array | null = null;
@@ -207,13 +216,18 @@ function initChart(el: HTMLCanvasElement) {
   });
 }
 
+function scaleVal(v: number): number {
+  return logScale.value ? Math.log1p(v) : v;
+}
+
 function updateChart(dense: Float32Array) {
   if (!specChart) return;
+  lastDense.value = dense;
   const n = dense.length;
 
-  const specData  = Array.from({ length: n }, (_, i) => Math.log1p(dense[i]));
-  const baseData  = avgCounts
-    ? Array.from({ length: n }, (_, i) => Math.log1p(avgCounts![i]))
+  const specData = Array.from({ length: n }, (_, i) => scaleVal(dense[i]));
+  const baseData = avgCounts
+    ? Array.from({ length: n }, (_, i) => scaleVal(avgCounts![i]))
     : null;
 
   if ((specChart.data.labels as string[]).length !== n) {
@@ -222,6 +236,9 @@ function updateChart(dense: Float32Array) {
 
   specChart.data.datasets[0].data = specData;
   if (baseData) specChart.data.datasets[1].data = baseData;
+
+  const yAxis = specChart.options.scales?.["y"] as any;
+  if (yAxis?.title) yAxis.title.text = logScale.value ? "log(cts+1)" : "counts";
 
   specChart.update("none");
 }
@@ -289,6 +306,10 @@ watch(gamma, (bins) => {
   updateChart(dense);
   pushWaterfallRow(dense);
 }, { deep: true });
+
+watch(logScale, () => {
+  if (lastDense.value) updateChart(lastDense.value);
+});
 </script>
 
 <style scoped>
@@ -355,6 +376,44 @@ watch(gamma, (bins) => {
 .rate-total { color: var(--text-faint); font-size: var(--font-size-xs); margin-left: auto; }
 
 /* ── Spectrum chart ───────────────────────────────────────────────────────── */
+
+.spec-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 3px 10px 2px;
+  flex-shrink: 0;
+}
+
+.spec-label {
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xxs);
+  text-transform: uppercase;
+  letter-spacing: var(--letter-spaced-md);
+}
+
+.scale-btns {
+  display: flex;
+  gap: 1px;
+}
+
+.scale-btn {
+  padding: 1px 7px;
+  background: transparent;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xxs);
+  cursor: pointer;
+}
+.scale-btn.active {
+  background: var(--accent-green);
+  color: #001a0a;
+  border-color: var(--accent-green);
+  font-weight: 700;
+}
 
 .spec-wrap {
   height: 110px;

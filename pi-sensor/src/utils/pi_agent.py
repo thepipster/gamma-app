@@ -37,6 +37,7 @@ SENSOR_DATA_COLUMNS = {
     "a1": "REAL DEFAULT NULL",
     "a2": "REAL DEFAULT NULL",
     "n_channels": "INTEGER DEFAULT NULL",
+    "gas_resistance": "REAL DEFAULT NULL",
     "is_anomaly": "INTEGER DEFAULT 0",
     "synced": "INTEGER DEFAULT 0",
 }
@@ -58,6 +59,7 @@ class PiStreamAgent:
             "pressure": False,
             "hackrf": False,
             "magnetic": False,
+            "bme680": False,
         }
         self._sensors_lock = threading.Lock()
         self._ws = None
@@ -97,6 +99,7 @@ class PiStreamAgent:
         pressure: bool,
         hackrf: bool = False,
         magnetic: bool = False,
+        bme680: bool = False,
     ) -> None:
         with self._sensors_lock:
             changed = (
@@ -104,12 +107,14 @@ class PiStreamAgent:
                 or self._sensors.get("pressure") != pressure
                 or self._sensors.get("hackrf") != hackrf
                 or self._sensors.get("magnetic") != magnetic
+                or self._sensors.get("bme680") != bme680
             )
             self._sensors = {
                 "radiacode": radiacode,
                 "pressure": pressure,
                 "hackrf": hackrf,
                 "magnetic": magnetic,
+                "bme680": bme680,
             }
         if changed and self._loop and self._ws:
             asyncio.run_coroutine_threadsafe(
@@ -203,7 +208,7 @@ class PiStreamAgent:
         for (
             row_id, ts, pressure, humidity, temp, mag_x, mag_y, mag_z,
             gamma_json, dose_rate_usvh, count_rate_cps, duration_s, a0, a1,
-            a2, n_channels,
+            a2, n_channels, gas_resistance,
         ) in rows:
             try:
                 gamma = json.loads(gamma_json) if gamma_json else []
@@ -229,6 +234,7 @@ class PiStreamAgent:
                 "a1": a1,
                 "a2": a2,
                 "n_channels": n_channels,
+                "gas_resistance": gas_resistance,
             }
             data.update({k: v for k, v in optional.items() if v is not None})
 
@@ -352,6 +358,7 @@ class PiStreamAgent:
                 "a1": "NULL",
                 "a2": "NULL",
                 "n_channels": "NULL",
+                "gas_resistance": "NULL",
             }
             fields = ["id", "timestamp", *defaults.keys()]
             select = ", ".join(

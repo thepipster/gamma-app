@@ -17,6 +17,7 @@ function normalizeSensors(sensors?: Partial<PiSensors> | null): PiSensors {
     pressure: Boolean(sensors?.pressure),
     hackrf: Boolean(sensors?.hackrf),
     magnetic: Boolean(sensors?.magnetic),
+    bme680: Boolean(sensors?.bme680),
   };
 }
 
@@ -48,6 +49,16 @@ function hasMagneticSignal(frame: PiSensorFrame | null | undefined): boolean {
   if (!frame) return false;
   return [frame.mag_x, frame.mag_y, frame.mag_z]
     .some((v) => typeof v === "number" && Number.isFinite(v) && v !== 0);
+}
+
+function hasBme680Signal(frame: PiSensorFrame | null | undefined): boolean {
+  if (!frame) return false;
+  return (
+    (typeof frame.temp === "number" && Number.isFinite(frame.temp)) ||
+    (typeof frame.humidity === "number" && Number.isFinite(frame.humidity)) ||
+    (typeof frame.gas_resistance === "number" &&
+      Number.isFinite(frame.gas_resistance))
+  );
 }
 
 function mergeDisplayGamma(
@@ -117,9 +128,12 @@ export function usePiSensors() {
         connected: true,
         sensors: {
           ...normalizeSensors(base.sensors),
-          radiacode: base.sensors.radiacode || hasGammaSignal(m.data) || m.data.gamma.length > 0,
+          radiacode: base.sensors.radiacode ||
+            hasGammaSignal(m.data) || m.data.gamma.length > 0,
           pressure: base.sensors.pressure || hasPressureSignal(m.data),
-          magnetic: Boolean(base.sensors.magnetic) || hasMagneticSignal(m.data),
+          magnetic: Boolean(base.sensors.magnetic) ||
+            hasMagneticSignal(m.data),
+          bme680: Boolean(base.sensors.bme680) || hasBme680Signal(m.data),
         },
         latest,
         last_seen_ms: m.last_seen_ms ?? m.data.timestamp ?? Date.now(),

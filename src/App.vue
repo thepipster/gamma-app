@@ -22,11 +22,12 @@
     </header>
 
     <main class="app-main">
-      <HomePage  v-show="page === 'home'"  />
-      <RFPage    v-show="page === 'rf'"    />
-      <GammaPage v-show="page === 'gamma'" />
-      <PressurePage v-show="page === 'pressure'" />
-      <MagneticPage v-show="page === 'magnetic'" />
+      <HomePage       v-show="page === 'home'"        />
+      <RFPage         v-show="page === 'rf'"          />
+      <GammaPage      v-show="page === 'gamma'"       />
+      <PressurePage   v-show="page === 'pressure'"    />
+      <MagneticPage   v-show="page === 'magnetic'"    />
+      <EnvironmentPage v-show="page === 'environment'" />
     </main>
 
     <footer>
@@ -41,17 +42,19 @@ import { invoke } from "@tauri-apps/api/core";
 import HomePage  from "./pages/HomePage.vue";
 import RFPage    from "./pages/RFPage.vue";
 import GammaPage from "./pages/GammaPage.vue";
-import PressurePage from "./pages/PressurePage.vue";
-import MagneticPage from "./pages/MagneticPage.vue";
-import StatusBar    from "./components/StatusBar.vue";
-import ControlPanel from "./components/ControlPanel.vue";
+import PressurePage    from "./pages/PressurePage.vue";
+import MagneticPage    from "./pages/MagneticPage.vue";
+import EnvironmentPage from "./pages/EnvironmentPage.vue";
+import StatusBar       from "./components/StatusBar.vue";
+import ControlPanel    from "./components/ControlPanel.vue";
 
 const PAGES = [
-  { id: "home",  label: "Home"  },
-  { id: "rf",    label: "RF"    },
-  { id: "gamma", label: "Gamma" },
-  { id: "pressure", label: "Pressure" },
-  { id: "magnetic", label: "Magnetic" },
+  { id: "home",        label: "Home"        },
+  { id: "rf",          label: "RF"          },
+  { id: "gamma",       label: "Gamma"       },
+  { id: "pressure",    label: "Pressure"    },
+  { id: "magnetic",    label: "Magnetic"    },
+  { id: "environment", label: "Environment" },
 ] as const;
 
 type PageId = typeof PAGES[number]["id"];

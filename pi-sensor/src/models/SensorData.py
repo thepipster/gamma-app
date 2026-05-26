@@ -40,6 +40,7 @@ class SensorData:
         self.a1 = None
         self.a2 = None
         self.n_channels = None
+        self.gas_resistance = None
         self.is_anomaly = False
         self.synced = False
 
@@ -71,6 +72,7 @@ class SensorData:
                     a1 REAL DEFAULT NULL,
                     a2 REAL DEFAULT NULL,
                     n_channels INTEGER DEFAULT NULL,
+                    gas_resistance REAL DEFAULT NULL,
                     is_anomaly INTEGER DEFAULT 0,
                     synced INTEGER DEFAULT 0      -- Sync status
                 )
@@ -94,6 +96,7 @@ class SensorData:
                 "a1": "REAL DEFAULT NULL",
                 "a2": "REAL DEFAULT NULL",
                 "n_channels": "INTEGER DEFAULT NULL",
+                "gas_resistance": "REAL DEFAULT NULL",
                 "is_anomaly": "INTEGER DEFAULT 0",
                 "synced": "INTEGER DEFAULT 0",
             }
@@ -148,7 +151,7 @@ class SensorData:
             qry = (
                 "SELECT id, timestamp, pressure, humidity, temp, mag_x, mag_y, "
                 "mag_z, gamma, synced, dose_rate_usvh, count_rate_cps, "
-                "duration_s, a0, a1, a2, n_channels, is_anomaly FROM sensor_data "
+                "duration_s, a0, a1, a2, n_channels, gas_resistance, is_anomaly FROM sensor_data "
                 "ORDER BY id ASC LIMIT ?"
             )
         else:
@@ -182,9 +185,9 @@ class SensorData:
             INSERT INTO sensor_data (
                 timestamp, pressure, humidity, temp, mag_x, mag_y, mag_z, gamma,
                 synced, dose_rate_usvh, count_rate_cps, duration_s, a0, a1, a2,
-                n_channels, is_anomaly
+                n_channels, gas_resistance, is_anomaly
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             self.timestamp,
             self.pressure,
@@ -202,6 +205,7 @@ class SensorData:
             self.a1,
             self.a2,
             self.n_channels,
+            self.gas_resistance,
             int(self.is_anomaly),
         ))
 
@@ -232,7 +236,7 @@ class SensorData:
         }
         # Optional live-only fields (not in SQLite schema)
         for key in ('dose_rate_usvh', 'count_rate_cps', 'duration_s',
-                    'a0', 'a1', 'a2', 'n_channels'):
+                    'a0', 'a1', 'a2', 'n_channels', 'gas_resistance'):
             val = getattr(self, key, None)
             if val is not None:
                 d[key] = val
@@ -262,7 +266,9 @@ class SensorData:
             self.a2 = row[15]
             self.n_channels = row[16]
         if len(row) > 17:
-            self.is_anomaly = bool(row[17])
+            self.gas_resistance = row[17]
+        if len(row) > 18:
+            self.is_anomaly = bool(row[18])
     
 
 if __name__ == "__main__":
